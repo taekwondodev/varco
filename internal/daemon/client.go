@@ -42,6 +42,16 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	return out, err
 }
 
+func (c *Client) Check(ctx context.Context) (CheckReport, error) {
+	var out CheckReport
+	err := c.do(ctx, http.MethodGet, "/v1/check", nil, &out)
+	return out, err
+}
+
+func (c *Client) Shutdown(ctx context.Context) error {
+	return c.do(ctx, http.MethodPost, "/v1/shutdown", nil, nil)
+}
+
 func (c *Client) SetSecret(ctx context.Context, name, value string) error {
 	return c.do(ctx, http.MethodPost, "/v1/secrets", setSecretRequest{Name: name, Value: value}, nil)
 }

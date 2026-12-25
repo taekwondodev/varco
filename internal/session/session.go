@@ -22,16 +22,17 @@ var (
 )
 
 type Session struct {
-	ID         string
-	Label      string
-	Policy     *policy.Policy
-	CreatedAt  time.Time
-	ExpiresAt  time.Time
+	ID          string
+	Label       string
+	Policy      *policy.Policy
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
 	SSHAuthSock string
-	tokenHash  [32]byte
-	revoked    bool
-	reqTimes   []time.Time
-	cleanups   []func()
+	tokenHash   [32]byte
+	revoked     bool
+	reqTimes    []time.Time
+	cleanups    []func()
+	expTimer    *time.Timer
 }
 
 type Info struct {
@@ -50,17 +51,19 @@ type Created struct {
 }
 
 type Manager struct {
-	mu     sync.Mutex
-	now    func() time.Time
-	byID   map[string]*Session
-	byHash map[[32]byte]*Session
+	mu           sync.Mutex
+	now          func() time.Time
+	useRealClock bool
+	byID         map[string]*Session
+	byHash       map[[32]byte]*Session
 }
 
 func NewManager() *Manager {
 	return &Manager{
-		now:    func() time.Time { return time.Now().UTC() },
-		byID:   make(map[string]*Session),
-		byHash: make(map[[32]byte]*Session),
+		now:          func() time.Time { return time.Now().UTC() },
+		useRealClock: true,
+		byID:         make(map[string]*Session),
+		byHash:       make(map[[32]byte]*Session),
 	}
 }
 
@@ -68,6 +71,7 @@ func (m *Manager) SetClock(fn func() time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.now = fn
+	m.useRealClock = false
 }
 
 func (m *Manager) Create(pol *policy.Policy, ttl time.Duration, label string, baseURL string) (Created, error) {
@@ -109,6 +113,12 @@ func (m *Manager) Create(pol *policy.Policy, ttl time.Duration, label string, ba
 		CreatedAt: now,
 		ExpiresAt: now.Add(ttl),
 		tokenHash: hash,
+	}
+	if m.useRealClock {
+		sessionID := id
+		s.expTimer = time.AfterFunc(ttl, func() {
+			m.expireIfDue(sessionID)
+		})
 	}
 	m.byID[id] = s
 	m.byHash[hash] = s
@@ -281,7 +291,23 @@ func (m *Manager) List() []Info {
 	return out
 }
 
+func (m *Manager) expireIfDue(id string) {
+	m.mu.Lock()
+	s, ok := m.byID[id]
+	if !ok || m.now().Before(s.ExpiresAt) {
+		m.mu.Unlock()
+		return
+	}
+	cleanups := m.removeLocked(s)
+	m.mu.Unlock()
+	runCleanups(cleanups)
+}
+
 func (m *Manager) removeLocked(s *Session) []func() {
+	if s.expTimer != nil {
+		s.expTimer.Stop()
+		s.expTimer = nil
+	}
 	delete(m.byID, s.ID)
 	delete(m.byHash, s.tokenHash)
 	cleanups := s.cleanups

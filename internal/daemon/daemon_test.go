@@ -319,4 +319,60 @@ func TestDaemonAllSlicesEndToEnd(t *testing.T) {
 	if _, err := os.Stat(sshSock); !os.IsNotExist(err) {
 		t.Fatalf("expected SSH socket %s unlinked after revoke", sshSock)
 	}
+
+	// 5. Check endpoint passes when all secrets and kinds match.
+	rep, err := admin.Check(ctx)
+	if err != nil || !rep.OK || rep.PoliciesChecked != 1 {
+		t.Fatalf("expected Check OK, got %+v err=%v", rep, err)
+	}
+	// Deleting a required secret makes Check fail with an actionable issue.
+	_ = admin.DeleteSecret(ctx, "my-aws")
+	rep, err = admin.Check(ctx)
+	if err != nil || rep.OK || len(rep.Issues) == 0 {
+		t.Fatalf("expected Check failure after deleting my-aws, got %+v err=%v", rep, err)
+	}
+
+	// 6. Remote Shutdown (varco down) cleanly closes daemon and signals Done().
+	if err := admin.Shutdown(ctx); err != nil {
+		t.Fatalf("admin.Shutdown: %v", err)
+	}
+	select {
+	case <-d.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon did not shut down via POST /v1/shutdown")
+	}
+}
+
+func TestDaemonStartupCleansOrphanSSHSockets(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "vrc-orph-")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	stateDir := filepath.Join(dir, "state")
+	_ = os.MkdirAll(stateDir, 0o700)
+	orphan := filepath.Join(stateDir, "ssh-deadbeef.sock")
+	if err := os.WriteFile(orphan, nil, 0o600); err != nil {
+		t.Fatalf("create orphan sock: %v", err)
+	}
+
+	d, err := Start(Config{
+		StateDir:    stateDir,
+		ConfigDir:   filepath.Join(dir, "config"),
+		DataAddr:    "127.0.0.1:0",
+		KeyProvider: keychain.NewMemoryProvider(nil),
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = d.Shutdown(ctx)
+	}()
+
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan ssh socket removed on startup, got err=%v", err)
+	}
 }

@@ -90,3 +90,27 @@ func TestSessionRevoke(t *testing.T) {
 		t.Fatalf("expected unknown_session after revoke, got ok=%v reason=%q", ok, reason)
 	}
 }
+
+func TestSessionAutoExpiresViaOneShotTimerWithoutPolling(t *testing.T) {
+	mgr := NewManager()
+	pol := testPolicy(t, 0)
+
+	cleaned := make(chan struct{}, 1)
+	created, err := mgr.Create(pol, 40*time.Millisecond, "ephemeral", "http://127.0.0.1:7420")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	mgr.AttachCleanup(created.Info.ID, "", func() {
+		cleaned <- struct{}{}
+	})
+
+	select {
+	case <-cleaned:
+	case <-time.After(time.Second):
+		t.Fatal("expected one-shot expiry timer to invoke cleanup without polling")
+	}
+
+	if _, reason, ok := mgr.Authenticate(created.Token); ok || reason != "unknown_session" {
+		t.Fatalf("expected session removed after timer expiry, got ok=%v reason=%q", ok, reason)
+	}
+}

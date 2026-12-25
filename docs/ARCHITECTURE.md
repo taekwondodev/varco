@@ -17,9 +17,10 @@
 | `internal/github` | Stdlib RS256 GitHub App JWT and cached repo/permission-scoped installation token minter |
 | `internal/awssts` | Stdlib SigV4 `sts:AssumeRole` broker serving native `AWS_CONTAINER_CREDENTIALS_FULL_URI` |
 | `internal/tailscale` | Stdlib `tailscaled` LocalAPI `WhoIs` gate enforcing allowed logins/tags on non-loopback requests |
+| `internal/service` | macOS LaunchAgent `.plist` rendering and `launchctl` bootstrap/bootout helpers |
 | `internal/proxy` | Unified data-plane HTTP/SSE/WebSocket proxy and token-minting endpoints |
-| `internal/daemon` | Control plane (`admin.sock` 0600) and data plane lifecycle, per-session SSH socket wiring |
-| `cmd/varco` | Lean daily CLI (`varco <cmd>`, `varco -d`, `varco up`, `add`, `ls`, `stop`, `log`, `use`, `git-credential`) |
+| `internal/daemon` | Control plane (`admin.sock` 0600) and data plane lifecycle, per-session SSH socket wiring, policy checks |
+| `cmd/varco` | Lean daily CLI (`varco <cmd>`, `varco -d`, `up`, `down`, `check`, `service`, `add`, `ls`, `stop`, `log`, `use`, `git-credential`) |
 
 ## Dual-plane layout
 

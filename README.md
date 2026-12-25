@@ -23,8 +23,15 @@ Running coding agents or isolated sandboxes should not require copying long-live
 ```sh
 make check
 
-# Start the daemon (control plane on 0600 Unix socket, data plane on 127.0.0.1:7420)
+# Start the daemon (or install it as a macOS LaunchAgent)
 ./varco up
+./varco service install
+
+# Validate policies against stored vault credentials
+./varco check
+
+# Stop the running daemon
+./varco down
 
 # Create a starter policy and bind it to the current directory
 ./varco init

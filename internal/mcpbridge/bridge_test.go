@@ -18,6 +18,10 @@ import (
 
 // TestHelperMCPServer runs as a fake stdio JSON-RPC MCP server when GO_WANT_MCP_HELPER=1.
 func TestHelperMCPServer(t *testing.T) {
+	if os.Getenv("GO_WANT_MCP_HELPER") == "crash" {
+		_, _ = os.Stderr.WriteString("fatal: missing OAuth client config")
+		os.Exit(2)
+	}
 	if os.Getenv("GO_WANT_MCP_HELPER") != "1" {
 		return
 	}
@@ -108,5 +112,23 @@ func TestStdioBridgeRoundTripNotificationAndTeardown(t *testing.T) {
 	dRec := httptest.NewRecorder()
 	if st := mgr.HandleHTTP(dRec, del, "default", "google-workspace", cfg); st != http.StatusNoContent {
 		t.Fatalf("delete status = %d, want 204", st)
+	}
+
+	// 4. Crashing worker surfaces bounded stderr tail in error response.
+	crashCfg := &policy.MCPStdio{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=TestHelperMCPServer"},
+		EnvLiterals: map[string]string{
+			"GO_WANT_MCP_HELPER": "crash",
+		},
+		ParsedIdleTimeout: 30 * time.Second,
+	}
+	cReq := httptest.NewRequest(http.MethodPost, "/mcp/broken", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	cRec := httptest.NewRecorder()
+	if st := mgr.HandleHTTP(cRec, cReq, "default", "broken", crashCfg); st != http.StatusBadGateway {
+		t.Fatalf("crash status = %d, want 502", st)
+	}
+	if !strings.Contains(cRec.Body.String(), "fatal: missing OAuth client config") {
+		t.Fatalf("expected stderr diagnostic in response body, got: %s", cRec.Body.String())
 	}
 }

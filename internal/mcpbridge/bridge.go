@@ -209,6 +209,7 @@ type worker struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
+	stderr *tailBuffer
 
 	writeMu sync.Mutex
 	mu      sync.Mutex
@@ -219,6 +220,36 @@ type worker struct {
 	idleTimer   *time.Timer
 	idleTimeout time.Duration
 	onIdle      func(*worker)
+}
+
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func newTailBuffer(max int) *tailBuffer {
+	return &tailBuffer{max: max}
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(p) >= t.max {
+		t.buf = append(t.buf[:0], p[len(p)-t.max:]...)
+		return len(p), nil
+	}
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.max {
+		t.buf = append(t.buf[:0], t.buf[len(t.buf)-t.max:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(string(t.buf))
 }
 
 func startWorker(cfg *policy.MCPStdio, env []string, onIdle func(*worker)) (*worker, error) {
@@ -235,7 +266,8 @@ func startWorker(cfg *policy.MCPStdio, env []string, onIdle func(*worker)) (*wor
 	if err != nil {
 		return nil, fmt.Errorf("mcp stdio stdout pipe: %w", err)
 	}
-	cmd.Stderr = io.Discard
+	stderrBuf := newTailBuffer(4096)
+	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start mcp stdio command %q: %w", cfg.Command, err)
@@ -250,6 +282,7 @@ func startWorker(cfg *policy.MCPStdio, env []string, onIdle func(*worker)) (*wor
 		cmd:         cmd,
 		stdin:       stdin,
 		stdout:      stdout,
+		stderr:      stderrBuf,
 		pending:     make(map[int64]chan []byte),
 		idleTimeout: idleTimeout,
 		onIdle:      onIdle,
@@ -309,16 +342,33 @@ func (w *worker) readLoop() {
 	w.close()
 }
 
+func (w *worker) brokenErr(cause error) error {
+	tail := ""
+	if w.stderr != nil {
+		tail = w.stderr.String()
+	}
+	if tail != "" && cause != nil {
+		return fmt.Errorf("%w: %v (stderr: %s)", errWorkerBroken, cause, tail)
+	}
+	if tail != "" {
+		return fmt.Errorf("%w (stderr: %s)", errWorkerBroken, tail)
+	}
+	if cause != nil {
+		return fmt.Errorf("%w: %v", errWorkerBroken, cause)
+	}
+	return errWorkerBroken
+}
+
 func (w *worker) sendNotification(raw []byte) error {
 	w.touch()
 	w.writeMu.Lock()
 	defer w.writeMu.Unlock()
 	if w.isClosed() {
-		return errWorkerBroken
+		return w.brokenErr(nil)
 	}
 	compact := append(bytesCompact(raw), '\n')
 	if _, err := w.stdin.Write(compact); err != nil {
-		return fmt.Errorf("%w: %v", errWorkerBroken, err)
+		return w.brokenErr(err)
 	}
 	return nil
 }
@@ -331,7 +381,7 @@ func (w *worker) roundTrip(ctx context.Context, rpc map[string]json.RawMessage, 
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
-		return nil, errWorkerBroken
+		return nil, w.brokenErr(nil)
 	}
 	w.pending[internalID] = ch
 	w.mu.Unlock()
@@ -359,13 +409,13 @@ func (w *worker) roundTrip(ctx context.Context, rpc map[string]json.RawMessage, 
 	w.writeMu.Unlock()
 	if writeErr != nil {
 		cleanupPending()
-		return nil, fmt.Errorf("%w: %v", errWorkerBroken, writeErr)
+		return nil, w.brokenErr(writeErr)
 	}
 
 	select {
 	case respLine, ok := <-ch:
 		if !ok {
-			return nil, errWorkerBroken
+			return nil, w.brokenErr(nil)
 		}
 		var respMap map[string]json.RawMessage
 		if err := json.Unmarshal(respLine, &respMap); err != nil {

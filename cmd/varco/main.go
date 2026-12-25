@@ -22,6 +22,7 @@ import (
 	"github.com/taekwondodev/varco/internal/daemon"
 	"github.com/taekwondodev/varco/internal/oauth"
 	"github.com/taekwondodev/varco/internal/policy"
+	"github.com/taekwondodev/varco/internal/service"
 	"github.com/taekwondodev/varco/internal/vault"
 )
 
@@ -38,8 +39,14 @@ func run(args []string) int {
 	switch args[0] {
 	case "up":
 		return cmdUp(args[1:])
+	case "down":
+		return cmdDown()
 	case "status":
 		return cmdStatus()
+	case "check":
+		return cmdCheck()
+	case "service":
+		return cmdService(args[1:])
 	case "init":
 		return cmdInit()
 	case "add":
@@ -74,7 +81,10 @@ Usage:
 
 Daemon & sessions:
   varco up [--addr 127.0.0.1:7420] [--tailscale-allow a,b]
+  varco down                             Gracefully stop the running daemon
   varco status                           Show daemon status
+  varco check                            Validate all policies against stored vault credentials
+  varco service install|uninstall        Manage the macOS LaunchAgent plist
   varco ls                               List active sessions
   varco stop [<id> | --all]              Revoke one or all sessions
   varco log [-n 50]                      Show recent audit events
@@ -139,15 +149,135 @@ func cmdUp(args []string) int {
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := d.Shutdown(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "shutdown error: %v\n", err)
-		return 1
+	select {
+	case <-sigCh:
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := d.Shutdown(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "shutdown error: %v\n", err)
+			return 1
+		}
+	case <-d.Done():
 	}
 	return 0
+}
+
+func cmdDown() int {
+	c, _, _, err := clientAndPaths()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if err := c.Shutdown(context.Background()); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	fmt.Println("varco daemon stopped")
+	return 0
+}
+
+func cmdCheck() int {
+	c, _, _, err := clientAndPaths()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	report, err := c.Check(context.Background())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if report.OK {
+		fmt.Printf("ok: %d policy file(s) validated against vault\n", report.PoliciesChecked)
+		return 0
+	}
+	for _, iss := range report.Issues {
+		if iss.Field != "" {
+			fmt.Fprintf(os.Stderr, "error [%s %s]: %s\n", iss.Policy, iss.Field, iss.Message)
+		} else {
+			fmt.Fprintf(os.Stderr, "error [%s]: %s\n", iss.Policy, iss.Message)
+		}
+	}
+	return 1
+}
+
+func cmdService(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: varco service install [--addr ...] [--tailscale-allow ...] [--no-load] | varco service uninstall")
+		return 2
+	}
+	plistPath, err := service.DefaultPlistPath()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	switch args[0] {
+	case "install":
+		fs := flag.NewFlagSet("service install", flag.ContinueOnError)
+		addr := fs.String("addr", "", "data-plane listen address")
+		tsAllow := fs.String("tailscale-allow", "", "comma-separated Tailscale logins or tags")
+		tsSock := fs.String("tailscale-sock", "", "path to tailscaled Unix socket")
+		noLoad := fs.Bool("no-load", false, "write plist without calling launchctl bootstrap")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2
+		}
+		binPath, err := os.Executable()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error resolving binary path: %v\n", err)
+			return 1
+		}
+		if resolved, rerr := filepath.EvalSymlinks(binPath); rerr == nil {
+			binPath = resolved
+		}
+		stateDir, configDir, err := daemon.DefaultPaths()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		var allowList []string
+		if strings.TrimSpace(*tsAllow) != "" {
+			for _, item := range strings.Split(*tsAllow, ",") {
+				if t := strings.TrimSpace(item); t != "" {
+					allowList = append(allowList, t)
+				}
+			}
+		}
+		cfg := service.LaunchAgentConfig{
+			BinaryPath:      binPath,
+			DataAddr:        *addr,
+			TailscaleAllow:  allowList,
+			TailscaleSocket: *tsSock,
+			StateDir:        stateDir,
+			ConfigDir:       configDir,
+			LogPath:         filepath.Join(stateDir, "daemon.log"),
+		}
+		if err := service.WritePlist(plistPath, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "error writing plist: %v\n", err)
+			return 1
+		}
+		if !*noLoad {
+			if err := service.LaunchctlBootstrap(plistPath); err != nil {
+				fmt.Fprintf(os.Stderr, "wrote %s, but %v\n", plistPath, err)
+				return 1
+			}
+		}
+		fmt.Printf("installed LaunchAgent: %s\n", plistPath)
+		return 0
+
+	case "uninstall":
+		_ = service.LaunchctlBootout(plistPath)
+		if err := service.RemovePlist(plistPath); err != nil {
+			fmt.Fprintf(os.Stderr, "error removing plist: %v\n", err)
+			return 1
+		}
+		fmt.Printf("uninstalled LaunchAgent: %s\n", plistPath)
+		return 0
+
+	default:
+		fmt.Fprintln(os.Stderr, "usage: varco service install | varco service uninstall")
+		return 2
+	}
 }
 
 func cmdStatus() int {

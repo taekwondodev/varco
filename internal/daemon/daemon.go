@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/taekwondodev/varco/internal/audit"
@@ -67,21 +68,35 @@ type Status struct {
 	TailscaleAllow []string `json:"tailscale_allow,omitempty"`
 }
 
+type CheckIssue struct {
+	Policy  string `json:"policy"`
+	Field   string `json:"field,omitempty"`
+	Message string `json:"message"`
+}
+
+type CheckReport struct {
+	OK              bool         `json:"ok"`
+	PoliciesChecked int          `json:"policies_checked"`
+	Issues          []CheckIssue `json:"issues,omitempty"`
+}
+
 type Daemon struct {
-	cfg       Config
-	vault     *vault.Store
-	policies  *policy.Loader
-	sessions  *session.Manager
-	audit     *audit.Logger
-	oauth     *oauth.Refresher
-	mcpBridge *mcpbridge.Manager
-	ghBroker  *github.Broker
-	awsBroker *awssts.Broker
-	adminSrv  *http.Server
-	dataSrv   *http.Server
-	adminLn   net.Listener
-	dataLn    net.Listener
-	dataURL   string
+	cfg          Config
+	vault        *vault.Store
+	policies     *policy.Loader
+	sessions     *session.Manager
+	audit        *audit.Logger
+	oauth        *oauth.Refresher
+	mcpBridge    *mcpbridge.Manager
+	ghBroker     *github.Broker
+	awsBroker    *awssts.Broker
+	adminSrv     *http.Server
+	dataSrv      *http.Server
+	adminLn      net.Listener
+	dataLn       net.Listener
+	dataURL      string
+	done         chan struct{}
+	shutdownOnce sync.Once
 }
 
 func Start(cfg Config) (*Daemon, error) {
@@ -129,6 +144,7 @@ func Start(cfg Config) (*Daemon, error) {
 		return nil, fmt.Errorf("varco daemon is already running on %s", cfg.AdminSocket)
 	}
 	_ = os.Remove(cfg.AdminSocket)
+	cleanupOrphanSSHSockets(cfg.StateDir)
 
 	adminLn, err := net.Listen("unix", cfg.AdminSocket)
 	if err != nil {
@@ -179,6 +195,7 @@ func Start(cfg Config) (*Daemon, error) {
 		adminLn:   adminLn,
 		dataLn:    dataLn,
 		dataURL:   "http://" + dataLn.Addr().String(),
+		done:      make(chan struct{}),
 	}
 
 	d.adminSrv = &http.Server{
@@ -214,24 +231,35 @@ func (d *Daemon) AdminSocket() string {
 	return d.cfg.AdminSocket
 }
 
+func (d *Daemon) Done() <-chan struct{} {
+	return d.done
+}
+
 func (d *Daemon) Shutdown(ctx context.Context) error {
-	var errs []error
-	if err := d.dataSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		errs = append(errs, err)
-	}
-	if err := d.adminSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		errs = append(errs, err)
-	}
-	d.sessions.RevokeAll()
-	d.mcpBridge.CloseAll()
-	d.vault.Close()
-	_ = os.Remove(d.cfg.AdminSocket)
-	return errors.Join(errs...)
+	var shutdownErr error
+	d.shutdownOnce.Do(func() {
+		var errs []error
+		if err := d.dataSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errs = append(errs, err)
+		}
+		if err := d.adminSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errs = append(errs, err)
+		}
+		d.sessions.RevokeAll()
+		d.mcpBridge.CloseAll()
+		d.vault.Close()
+		_ = os.Remove(d.cfg.AdminSocket)
+		close(d.done)
+		shutdownErr = errors.Join(errs...)
+	})
+	return shutdownErr
 }
 
 func (d *Daemon) adminHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/status", d.handleStatus)
+	mux.HandleFunc("GET /v1/check", d.handleCheck)
+	mux.HandleFunc("POST /v1/shutdown", d.handleShutdown)
 	mux.HandleFunc("GET /v1/secrets", d.handleSecretsList)
 	mux.HandleFunc("POST /v1/secrets", d.handleSecretSet)
 	mux.HandleFunc("POST /v1/secrets/oauth", d.handleOAuthSet)
@@ -522,6 +550,98 @@ func (d *Daemon) handleAuditTail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, events)
+}
+
+func (d *Daemon) handleShutdown(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "shutting_down"})
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = d.Shutdown(ctx)
+	}()
+}
+
+func (d *Daemon) handleCheck(w http.ResponseWriter, _ *http.Request) {
+	names, err := d.policies.ListNames()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	vaultKinds := make(map[string]vault.Kind)
+	for _, m := range d.vault.List() {
+		vaultKinds[m.Name] = m.Kind
+	}
+
+	report := CheckReport{OK: true, PoliciesChecked: len(names)}
+	addIssue := func(polName, field, msg string) {
+		report.OK = false
+		report.Issues = append(report.Issues, CheckIssue{Policy: polName, Field: field, Message: msg})
+	}
+
+	for _, name := range names {
+		pol, err := d.policies.Load(name)
+		if err != nil {
+			addIssue(name, "", err.Error())
+			continue
+		}
+		for routeKey, route := range pol.Routes {
+			kind, ok := vaultKinds[route.Secret]
+			if !ok {
+				addIssue(name, "routes."+routeKey, fmt.Sprintf("missing secret %q in vault", route.Secret))
+			} else if kind != vault.KindStatic && kind != vault.KindOAuth {
+				addIssue(name, "routes."+routeKey, fmt.Sprintf("secret %q has kind %q (want static or oauth)", route.Secret, kind))
+			}
+		}
+		for bridgeName, bridge := range pol.MCPStdio {
+			for envKey, secretName := range bridge.EnvSecrets {
+				kind, ok := vaultKinds[secretName]
+				if !ok {
+					addIssue(name, "mcp_stdio."+bridgeName+"."+envKey, fmt.Sprintf("missing secret %q in vault", secretName))
+				} else if kind != vault.KindStatic {
+					addIssue(name, "mcp_stdio."+bridgeName+"."+envKey, fmt.Sprintf("secret %q has kind %q (want static)", secretName, kind))
+				}
+			}
+		}
+		if pol.SSH != nil {
+			for _, keyName := range pol.SSH.Keys {
+				kind, ok := vaultKinds[keyName]
+				if !ok {
+					addIssue(name, "ssh.keys", fmt.Sprintf("missing ssh key %q in vault", keyName))
+				} else if kind != vault.KindSSHKey {
+					addIssue(name, "ssh.keys", fmt.Sprintf("secret %q has kind %q (want ssh_key)", keyName, kind))
+				}
+			}
+		}
+		if pol.GitHub != nil {
+			kind, ok := vaultKinds[pol.GitHub.Secret]
+			if !ok {
+				addIssue(name, "github.secret", fmt.Sprintf("missing github app %q in vault", pol.GitHub.Secret))
+			} else if kind != vault.KindGitHubApp {
+				addIssue(name, "github.secret", fmt.Sprintf("secret %q has kind %q (want github_app)", pol.GitHub.Secret, kind))
+			}
+		}
+		if pol.AWS != nil {
+			kind, ok := vaultKinds[pol.AWS.Secret]
+			if !ok {
+				addIssue(name, "aws.secret", fmt.Sprintf("missing aws role %q in vault", pol.AWS.Secret))
+			} else if kind != vault.KindAWSRole {
+				addIssue(name, "aws.secret", fmt.Sprintf("secret %q has kind %q (want aws_role)", pol.AWS.Secret, kind))
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, report)
+}
+
+func cleanupOrphanSSHSockets(stateDir string) {
+	matches, err := filepath.Glob(filepath.Join(stateDir, "ssh-*.sock"))
+	if err != nil {
+		return
+	}
+	for _, p := range matches {
+		_ = os.Remove(p)
+	}
 }
 
 func isSocketAlive(socketPath string) bool {
