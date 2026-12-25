@@ -1,22 +1,28 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/taekwondodev/varco/internal/daemon"
+	"github.com/taekwondodev/varco/internal/oauth"
 	"github.com/taekwondodev/varco/internal/policy"
+	"github.com/taekwondodev/varco/internal/vault"
 )
 
 func main() {
@@ -50,6 +56,8 @@ func run(args []string) int {
 		return cmdStop(args[1:])
 	case "log":
 		return cmdLog(args[1:])
+	case "git-credential":
+		return cmdGitCredential(args[1:])
 	default:
 		return cmdExec(args)
 	}
@@ -59,23 +67,31 @@ func printUsage() {
 	fmt.Print(`varco - local credential broker for developer and agent sessions
 
 Usage:
-  varco <cmd> [args...]                Run command with default or directory policy
-  varco -p <policy> <cmd> [args...]    Run command with explicit policy
-  varco -- <cmd> [args...]             Run command whose name matches a varco subcommand
+  varco <cmd> [args...]                  Run command with default or directory policy
+  varco -p <policy> <cmd> [args...]      Run command with explicit policy
+  varco -d [-p <policy>] [--ttl 8h]      Create a detached persistent session (prints env)
+  varco -- <cmd> [args...]               Run command whose name matches a varco subcommand
 
 Daemon & sessions:
-  varco up [--addr 127.0.0.1:7420]     Start the local daemon
-  varco status                         Show daemon status
-  varco ls                             List active sessions
-  varco stop [<id> | --all]            Revoke one or all sessions
-  varco log [-n 50]                    Show recent audit events
+  varco up [--addr 127.0.0.1:7420] [--tailscale-allow a,b]
+  varco status                           Show daemon status
+  varco ls                               List active sessions
+  varco stop [<id> | --all]              Revoke one or all sessions
+  varco log [-n 50]                      Show recent audit events
 
 Secrets & policies:
-  varco init                           Create a starter default policy file
-  varco add <name> [--stdin]           Store a static secret in the encrypted vault
-  varco secrets                        List stored secret names
-  varco rm <name>                      Delete a stored secret
-  varco use <policy>                   Save default policy for the current directory
+  varco init                             Create a starter default policy file
+  varco add openai [--name openai]       Sign in with ChatGPT (OpenAI OAuth)
+  varco add <name> [--stdin]             Store a static secret
+  varco add <name> --ssh <keyfile>       Store an SSH private key
+  varco add <name> --github-app --app-id ID --installation-id ID --pem FILE
+  varco add <name> --aws-role --role-arn ARN --region REGION
+  varco secrets                          List stored credential names
+  varco rm <name>                        Delete a stored credential
+  varco use <policy>                     Save default policy for the current directory
+
+Helpers:
+  varco git-credential <get|store|erase> Git credential helper backed by VARCO_URL/VARCO_TOKEN
 `)
 }
 
@@ -91,17 +107,35 @@ func clientAndPaths() (*daemon.Client, string, string, error) {
 func cmdUp(args []string) int {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	addr := fs.String("addr", "", "data-plane listen address (default 127.0.0.1:7420)")
+	tsAllow := fs.String("tailscale-allow", "", "comma-separated Tailscale logins or tags allowed on non-loopback")
+	tsSock := fs.String("tailscale-sock", "", "path to tailscaled Unix socket")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
-	d, err := daemon.Start(daemon.Config{DataAddr: *addr})
+	var allowList []string
+	if strings.TrimSpace(*tsAllow) != "" {
+		for _, item := range strings.Split(*tsAllow, ",") {
+			if t := strings.TrimSpace(item); t != "" {
+				allowList = append(allowList, t)
+			}
+		}
+	}
+
+	d, err := daemon.Start(daemon.Config{
+		DataAddr:        *addr,
+		TailscaleAllow:  allowList,
+		TailscaleSocket: *tsSock,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 
 	fmt.Printf("varco up\n  data:  %s\n  admin: %s\n", d.DataURL(), d.AdminSocket())
+	if len(allowList) > 0 {
+		fmt.Printf("  ts:    %s\n", strings.Join(allowList, ", "))
+	}
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -136,6 +170,9 @@ func cmdStatus() int {
 	if len(st.Policies) > 0 {
 		fmt.Printf("policies: %s\n", strings.Join(st.Policies, ", "))
 	}
+	if len(st.TailscaleAllow) > 0 {
+		fmt.Printf("ts_allow: %s\n", strings.Join(st.TailscaleAllow, ", "))
+	}
 	return 0
 }
 
@@ -166,7 +203,7 @@ func cmdInit() int {
   "routes": {
     "llm/openai": {
       "target": "https://api.openai.com/v1",
-      "secret": "openai-api",
+      "secret": "openai",
       "auth_header": "Authorization",
       "auth_prefix": "Bearer ",
       "methods": ["GET", "POST"],
@@ -184,36 +221,50 @@ func cmdInit() int {
 }
 
 func cmdAdd(args []string) int {
+	if len(args) > 0 && args[0] == "openai" {
+		return cmdAddOpenAI(args[1:])
+	}
+
 	fs := flag.NewFlagSet("add", flag.ContinueOnError)
 	fromStdin := fs.Bool("stdin", false, "read secret value from stdin")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	if fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: varco add <name> [--stdin]")
-		return 2
-	}
-	name := fs.Arg(0)
+	sshPath := fs.String("ssh", "", "path to SSH private key file")
+	isGHApp := fs.Bool("github-app", false, "store a GitHub App credential")
+	appID := fs.String("app-id", "", "GitHub App ID")
+	installID := fs.String("installation-id", "", "GitHub App installation ID")
+	pemPath := fs.String("pem", "", "path to GitHub App RSA private key PEM")
+	ghBaseURL := fs.String("api-base", "", "optional GitHub API base URL override")
+	isAWSRole := fs.Bool("aws-role", false, "store an AWS STS role broker credential")
+	roleARN := fs.String("role-arn", "", "target AWS IAM Role ARN")
+	awsRegion := fs.String("region", "", "AWS region (e.g. eu-south-1)")
+	awsEndpoint := fs.String("endpoint", "", "optional custom STS endpoint")
 
-	var val string
-	if *fromStdin || !isTerminal(os.Stdin) {
-		raw, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error reading stdin: %v\n", err)
-			return 1
-		}
-		val = strings.TrimRight(string(raw), "\r\n")
-	} else {
-		var err error
-		val, err = promptSecret(fmt.Sprintf("Secret value for %q: ", name))
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error reading secret: %v\n", err)
-			return 1
+	// Allow flags before or after <name> (e.g. `varco add mykey --ssh ~/.ssh/id_ed25519`).
+	var name string
+	var flagArgs []string
+	for i := 0; i < len(args); i++ {
+		if strings.HasPrefix(args[i], "-") {
+			flagArgs = append(flagArgs, args[i])
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") &&
+				args[i] != "--stdin" && args[i] != "--github-app" && args[i] != "--aws-role" &&
+				!strings.Contains(args[i], "=") {
+				flagArgs = append(flagArgs, args[i+1])
+				i++
+			}
+		} else if name == "" {
+			name = args[i]
+		} else {
+			flagArgs = append(flagArgs, args[i])
 		}
 	}
-	if val == "" {
-		fmt.Fprintln(os.Stderr, "error: secret value cannot be empty")
-		return 1
+	if err := fs.Parse(flagArgs); err != nil {
+		return 2
+	}
+	if name == "" && fs.NArg() == 1 {
+		name = fs.Arg(0)
+	}
+	if name == "" {
+		fmt.Fprintln(os.Stderr, "usage: varco add <name> [--stdin | --ssh FILE | --github-app ... | --aws-role ...]")
+		return 2
 	}
 
 	c, _, _, err := clientAndPaths()
@@ -221,11 +272,179 @@ func cmdAdd(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	if err := c.SetSecret(context.Background(), name, val); err != nil {
+	ctx := context.Background()
+
+	switch {
+	case *sshPath != "":
+		raw, err := os.ReadFile(*sshPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error reading ssh key: %v\n", err)
+			return 1
+		}
+		fp, err := c.SetSSHKey(ctx, name, string(raw))
+		clear(raw)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("stored ssh key %q (%s)\n", name, fp)
+		return 0
+
+	case *isGHApp:
+		if *appID == "" || *installID == "" || *pemPath == "" {
+			fmt.Fprintln(os.Stderr, "error: --github-app requires --app-id, --installation-id, and --pem")
+			return 2
+		}
+		raw, err := os.ReadFile(*pemPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error reading pem: %v\n", err)
+			return 1
+		}
+		err = c.SetGitHubApp(ctx, name, vault.GitHubAppCredential{
+			AppID:          *appID,
+			InstallationID: *installID,
+			PrivateKeyPEM:  vault.NewSecret(string(raw)),
+			APIBaseURL:     *ghBaseURL,
+		})
+		clear(raw)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("stored github app %q (app=%s installation=%s)\n", name, *appID, *installID)
+		return 0
+
+	case *isAWSRole:
+		if *roleARN == "" || *awsRegion == "" {
+			fmt.Fprintln(os.Stderr, "error: --aws-role requires --role-arn and --region")
+			return 2
+		}
+		akid, err := promptSecret("AWS Access Key ID: ")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error reading access key: %v\n", err)
+			return 1
+		}
+		sak, err := promptSecret("AWS Secret Access Key: ")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error reading secret key: %v\n", err)
+			return 1
+		}
+		err = c.SetAWSRole(ctx, name, vault.AWSRoleCredential{
+			AccessKeyID:     vault.NewSecret(strings.TrimSpace(akid)),
+			SecretAccessKey: vault.NewSecret(strings.TrimSpace(sak)),
+			RoleARN:         *roleARN,
+			Region:          *awsRegion,
+			Endpoint:        *awsEndpoint,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("stored aws role %q (%s)\n", name, *roleARN)
+		return 0
+
+	default:
+		var val string
+		if *fromStdin || !isTerminal(os.Stdin) {
+			raw, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error reading stdin: %v\n", err)
+				return 1
+			}
+			val = strings.TrimRight(string(raw), "\r\n")
+		} else {
+			val, err = promptSecret(fmt.Sprintf("Secret value for %q: ", name))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error reading secret: %v\n", err)
+				return 1
+			}
+		}
+		if val == "" {
+			fmt.Fprintln(os.Stderr, "error: secret value cannot be empty")
+			return 1
+		}
+		if err := c.SetSecret(ctx, name, val); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("stored secret %q\n", name)
+		return 0
+	}
+}
+
+func cmdAddOpenAI(args []string) int {
+	fs := flag.NewFlagSet("add openai", flag.ContinueOnError)
+	name := fs.String("name", "openai", "vault credential name")
+	manual := fs.Bool("manual", false, "skip local callback server and paste redirect URL manually")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	c, _, _, err := clientAndPaths()
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	fmt.Printf("stored secret %q\n", name)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	st, err := c.Status(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	flow, err := oauth.StartOpenAIFlow(st.HostID, oauth.DefaultEndpoints())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	fmt.Printf("Open this URL in your browser to sign in with ChatGPT:\n\n  %s\n\n", flow.AuthURL)
+
+	var cb oauth.CallbackResult
+	if *manual {
+		fmt.Print("Paste the final redirect URL (http://127.0.0.1:1455/auth/callback?...): ")
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			fmt.Fprintf(os.Stderr, "error reading callback URL: %v\n", err)
+			return 1
+		}
+		cb, err = oauth.ParseCallbackURL(line, flow.Endpoints.RedirectURI, flow.State)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+	} else {
+		resCh, errCh, cleanup, err := oauth.ListenCallback(ctx, flow)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v (re-run with --manual on headless hosts)\n", err)
+			return 1
+		}
+		defer cleanup()
+
+		fmt.Println("Waiting for browser callback on http://127.0.0.1:1455/auth/callback ...")
+		select {
+		case cb = <-resCh:
+		case cbErr := <-errCh:
+			fmt.Fprintf(os.Stderr, "error: %v\n", cbErr)
+			return 1
+		case <-ctx.Done():
+			fmt.Fprintln(os.Stderr, "error: login timed out or cancelled")
+			return 1
+		}
+	}
+
+	cred, err := oauth.ExchangeCode(ctx, nil, flow, cb)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error exchanging code: %v\n", err)
+		return 1
+	}
+	if err := c.SetOAuth(ctx, *name, cred); err != nil {
+		fmt.Fprintf(os.Stderr, "error storing oauth credential: %v\n", err)
+		return 1
+	}
+	fmt.Printf("stored OpenAI OAuth credential %q (expires %s)\n", *name, cred.ExpiresAt.Local().Format(time.RFC3339))
 	return 0
 }
 
@@ -245,7 +464,11 @@ func cmdSecrets() int {
 		return 0
 	}
 	for _, item := range items {
-		fmt.Printf("%-24s %-10s updated %s\n", item.Name, item.Kind, item.UpdatedAt.Local().Format(time.RFC3339))
+		summary := ""
+		if item.Summary != "" {
+			summary = " [" + item.Summary + "]"
+		}
+		fmt.Printf("%-20s %-11s updated %s%s\n", item.Name, item.Kind, item.UpdatedAt.Local().Format(time.RFC3339), summary)
 	}
 	return 0
 }
@@ -398,9 +621,71 @@ func cmdLog(args []string) int {
 	return 0
 }
 
+func cmdGitCredential(args []string) int {
+	if len(args) == 0 || args[0] != "get" {
+		// store/erase are intentional no-ops: varco owns token lifecycle.
+		return 0
+	}
+	attrs := make(map[string]string)
+	sc := bufio.NewScanner(os.Stdin)
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" {
+			break
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			attrs[k] = v
+		}
+	}
+	if attrs["host"] != "" && attrs["host"] != "github.com" {
+		return 0
+	}
+
+	baseURL := strings.TrimRight(os.Getenv("VARCO_URL"), "/")
+	token := strings.TrimSpace(os.Getenv("VARCO_TOKEN"))
+	if baseURL == "" || token == "" {
+		fmt.Fprintln(os.Stderr, "varco git-credential: VARCO_URL and VARCO_TOKEN must be set")
+		return 1
+	}
+
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/github/token", nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "varco git-credential: %v\n", err)
+		return 1
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "varco git-credential: %v\n", err)
+		return 1
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		fmt.Fprintf(os.Stderr, "varco git-credential: broker returned %d: %s\n", resp.StatusCode, strings.TrimSpace(string(body)))
+		return 1
+	}
+	var parsed struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil || parsed.Token == "" {
+		fmt.Fprintln(os.Stderr, "varco git-credential: invalid broker response")
+		return 1
+	}
+
+	fmt.Printf("protocol=https\nhost=github.com\nusername=x-access-token\npassword=%s\n", parsed.Token)
+	return 0
+}
+
 func cmdExec(args []string) int {
 	var polName string
 	var ttl string
+	var label string
+	var detach bool
+	var asJSON bool
 
 	i := 0
 	for i < len(args) {
@@ -422,6 +707,19 @@ func cmdExec(args []string) int {
 			}
 			ttl = args[i+1]
 			i += 2
+		case "--label":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "error: --label requires a value")
+				return 2
+			}
+			label = args[i+1]
+			i += 2
+		case "-d", "--detach":
+			detach = true
+			i++
+		case "--json":
+			asJSON = true
+			i++
 		default:
 			if strings.HasPrefix(args[i], "-") {
 				fmt.Fprintf(os.Stderr, "error: unknown flag %q (use -- before command flags)\n", args[i])
@@ -431,7 +729,7 @@ func cmdExec(args []string) int {
 		}
 	}
 doneFlags:
-	if i >= len(args) {
+	if !detach && i >= len(args) {
 		printUsage()
 		return 2
 	}
@@ -460,10 +758,37 @@ doneFlags:
 		}
 	}
 
-	created, err := c.CreateSession(context.Background(), polName, ttl, cmdArgs[0])
+	if label == "" {
+		if len(cmdArgs) > 0 {
+			label = cmdArgs[0]
+		} else {
+			label = "detached"
+		}
+	}
+
+	created, err := c.CreateSession(context.Background(), polName, ttl, label)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
+	}
+
+	if detach {
+		if asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(created)
+			return 0
+		}
+		fmt.Printf("# session %s (policy=%s, expires=%s)\n", created.Info.ID, created.Info.Policy, created.Info.ExpiresAt.Local().Format(time.RFC3339))
+		keys := make([]string, 0, len(created.Env))
+		for k := range created.Env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Printf("export %s=%q\n", k, created.Env[k])
+		}
+		return 0
 	}
 
 	defer func() {

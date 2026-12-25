@@ -27,17 +27,20 @@ type Session struct {
 	Policy     *policy.Policy
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
+	SSHAuthSock string
 	tokenHash  [32]byte
 	revoked    bool
 	reqTimes   []time.Time
+	cleanups   []func()
 }
 
 type Info struct {
-	ID        string    `json:"id"`
-	Label     string    `json:"label,omitempty"`
-	Policy    string    `json:"policy"`
-	CreatedAt time.Time `json:"created_at"`
-	ExpiresAt time.Time `json:"expires_at"`
+	ID          string    `json:"id"`
+	Label       string    `json:"label,omitempty"`
+	Policy      string    `json:"policy"`
+	SSHAuthSock string    `json:"ssh_auth_sock,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	ExpiresAt   time.Time `json:"expires_at"`
 }
 
 type Created struct {
@@ -47,10 +50,10 @@ type Created struct {
 }
 
 type Manager struct {
-	mu       sync.Mutex
-	now      func() time.Time
-	byID     map[string]*Session
-	byHash   map[[32]byte]*Session
+	mu     sync.Mutex
+	now    func() time.Time
+	byID   map[string]*Session
+	byHash map[[32]byte]*Session
 }
 
 func NewManager() *Manager {
@@ -110,9 +113,18 @@ func (m *Manager) Create(pol *policy.Policy, ttl time.Duration, label string, ba
 	m.byID[id] = s
 	m.byHash[hash] = s
 
-	env := make(map[string]string, len(pol.Env)+2)
+	env := make(map[string]string, len(pol.Env)+6)
 	env["VARCO_URL"] = baseURL
 	env["VARCO_TOKEN"] = token
+	if pol.AWS != nil {
+		env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = baseURL + "/aws/credentials"
+		env["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = token
+	}
+	if pol.GitHub != nil {
+		env["GIT_CONFIG_COUNT"] = "1"
+		env["GIT_CONFIG_KEY_0"] = "credential.https://github.com.helper"
+		env["GIT_CONFIG_VALUE_0"] = "!varco git-credential"
+	}
 	for k, tmpl := range pol.Env {
 		val := tmpl
 		val = replaceAll(val, "$VARCO_TOKEN", token)
@@ -135,6 +147,41 @@ func (m *Manager) Create(pol *policy.Policy, ttl time.Duration, label string, ba
 	}, nil
 }
 
+func (m *Manager) AttachCleanup(id string, sshSock string, cleanup func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.byID[id]
+	if !ok {
+		if cleanup != nil {
+			cleanup()
+		}
+		return
+	}
+	if sshSock != "" {
+		s.SSHAuthSock = sshSock
+	}
+	if cleanup != nil {
+		s.cleanups = append(s.cleanups, cleanup)
+	}
+}
+
+func (m *Manager) IsActive(id string) (*Session, bool) {
+	m.mu.Lock()
+	s, ok := m.byID[id]
+	if !ok {
+		m.mu.Unlock()
+		return nil, false
+	}
+	if s.revoked || !m.now().Before(s.ExpiresAt) {
+		cleanups := m.removeLocked(s)
+		m.mu.Unlock()
+		runCleanups(cleanups)
+		return nil, false
+	}
+	m.mu.Unlock()
+	return s, true
+}
+
 func (m *Manager) Authenticate(token string) (*Session, string, bool) {
 	if token == "" || len(token) < len(TokenPrefix)+16 {
 		return nil, "missing_or_invalid_token", false
@@ -142,22 +189,24 @@ func (m *Manager) Authenticate(token string) (*Session, string, bool) {
 	hash := sha256.Sum256([]byte(token))
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	s, ok := m.byHash[hash]
 	if !ok {
+		m.mu.Unlock()
 		return nil, "unknown_session", false
 	}
 	if subtle.ConstantTimeCompare(s.tokenHash[:], hash[:]) != 1 {
+		m.mu.Unlock()
 		return nil, "unknown_session", false
 	}
 	if s.revoked {
+		m.mu.Unlock()
 		return nil, "session_revoked", false
 	}
 	now := m.now()
 	if !now.Before(s.ExpiresAt) {
-		delete(m.byID, s.ID)
-		delete(m.byHash, s.tokenHash)
+		cleanups := m.removeLocked(s)
+		m.mu.Unlock()
+		runCleanups(cleanups)
 		return nil, "session_expired", false
 	}
 	if limit := s.Policy.RateLimitRPM; limit > 0 {
@@ -170,63 +219,82 @@ func (m *Manager) Authenticate(token string) (*Session, string, bool) {
 		}
 		if len(keep) >= limit {
 			s.reqTimes = keep
+			m.mu.Unlock()
 			return s, "rate_limit_exceeded", false
 		}
 		s.reqTimes = append(keep, now)
 	}
+	m.mu.Unlock()
 	return s, "", true
 }
 
 func (m *Manager) Revoke(id string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	s, ok := m.byID[id]
 	if !ok {
+		m.mu.Unlock()
 		return ErrSessionNotFound
 	}
 	s.revoked = true
-	delete(m.byID, id)
-	delete(m.byHash, s.tokenHash)
+	cleanups := m.removeLocked(s)
+	m.mu.Unlock()
+	runCleanups(cleanups)
 	return nil
 }
 
 func (m *Manager) RevokeAll() int {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
+	var allCleanups []func()
 	count := 0
-	for id, s := range m.byID {
+	for _, s := range m.byID {
 		s.revoked = true
-		delete(m.byID, id)
-		delete(m.byHash, s.tokenHash)
+		allCleanups = append(allCleanups, m.removeLocked(s)...)
 		count++
 	}
+	m.mu.Unlock()
+	runCleanups(allCleanups)
 	return count
 }
 
 func (m *Manager) List() []Info {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	now := m.now()
+	var expiredCleanups []func()
 	out := make([]Info, 0, len(m.byID))
-	for id, s := range m.byID {
+	for _, s := range m.byID {
 		if s.revoked || !now.Before(s.ExpiresAt) {
-			delete(m.byID, id)
-			delete(m.byHash, s.tokenHash)
+			expiredCleanups = append(expiredCleanups, m.removeLocked(s)...)
 			continue
 		}
 		out = append(out, Info{
-			ID:        s.ID,
-			Label:     s.Label,
-			Policy:    s.Policy.Name,
-			CreatedAt: s.CreatedAt,
-			ExpiresAt: s.ExpiresAt,
+			ID:          s.ID,
+			Label:       s.Label,
+			Policy:      s.Policy.Name,
+			SSHAuthSock: s.SSHAuthSock,
+			CreatedAt:   s.CreatedAt,
+			ExpiresAt:   s.ExpiresAt,
 		})
 	}
+	m.mu.Unlock()
+	runCleanups(expiredCleanups)
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out
+}
+
+func (m *Manager) removeLocked(s *Session) []func() {
+	delete(m.byID, s.ID)
+	delete(m.byHash, s.tokenHash)
+	cleanups := s.cleanups
+	s.cleanups = nil
+	return cleanups
+}
+
+func runCleanups(cleanups []func()) {
+	for _, fn := range cleanups {
+		if fn != nil {
+			fn()
+		}
+	}
 }
 
 func replaceAll(s, old, newVal string) string {

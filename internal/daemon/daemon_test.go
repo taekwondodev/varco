@@ -2,6 +2,12 @@ package daemon
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/taekwondodev/varco/internal/keychain"
+	"github.com/taekwondodev/varco/internal/oauth"
+	"github.com/taekwondodev/varco/internal/vault"
 )
 
 func TestDaemonEndToEndControlAndDataPlane(t *testing.T) {
@@ -127,5 +137,186 @@ func TestDaemonEndToEndControlAndDataPlane(t *testing.T) {
 	}
 	if _, err := os.Stat(d.AdminSocket()); !os.IsNotExist(err) {
 		t.Fatalf("expected admin socket removed on shutdown, got err=%v", err)
+	}
+}
+
+func TestDaemonAllSlicesEndToEnd(t *testing.T) {
+	var llmAuth string
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/responses":
+			llmAuth = r.Header.Get("Authorization")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/oauth/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "refreshed-openai-access",
+				"refresh_token": "refreshed-openai-refresh",
+				"scope":         oauth.Scope,
+				"expires_in":    3600,
+			})
+		case "/app/installations/77/access_tokens":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":      "ghs_end_to_end_tok",
+				"expires_at": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+			})
+		case "/sts":
+			exp := time.Now().UTC().Add(15 * time.Minute).Format(time.RFC3339)
+			w.Header().Set("Content-Type", "text/xml")
+			_, _ = w.Write([]byte(`<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials><AccessKeyId>ASIA_E2E</AccessKeyId><SecretAccessKey>SEC_E2E</SecretAccessKey><SessionToken>TOK_E2E</SessionToken><Expiration>` + exp + `</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockAPI.Close()
+
+	// Generate ephemeral SSH + RSA test keys (no real user keys touched).
+	_, edPriv, _ := ed25519.GenerateKey(rand.Reader)
+	sshBlock, _ := ssh.MarshalPrivateKey(edPriv, "test")
+	sshPEM := pem.EncodeToMemory(sshBlock)
+
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	rsaPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)})
+
+	dir, err := os.MkdirTemp("/tmp", "vrc-all-")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	stateDir := filepath.Join(dir, "state")
+	configDir := filepath.Join(dir, "config")
+	_ = os.MkdirAll(filepath.Join(configDir, "policies"), 0o700)
+
+	polJSON := fmt.Sprintf(`{
+		"name": "full",
+		"routes": {
+			"llm/openai": {
+				"target": "%s/v1",
+				"secret": "openai",
+				"methods": ["POST"],
+				"path_prefixes": ["/responses"]
+			}
+		},
+		"ssh": {
+			"keys": ["my-ssh"],
+			"allow_unbound": true
+		},
+		"github": {
+			"secret": "my-gh",
+			"repositories": ["varco"],
+			"permissions": {"contents": "write"}
+		},
+		"aws": {
+			"secret": "my-aws",
+			"duration_seconds": 900
+		}
+	}`, mockAPI.URL)
+	_ = os.WriteFile(filepath.Join(configDir, "policies", "full.json"), []byte(polJSON), 0o600)
+
+	d, err := Start(Config{
+		StateDir:    stateDir,
+		ConfigDir:   configDir,
+		DataAddr:    "127.0.0.1:0",
+		KeyProvider: keychain.NewMemoryProvider(nil),
+		HTTPClient:  mockAPI.Client(),
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = d.Shutdown(ctx)
+	}()
+
+	ctx := context.Background()
+	admin := NewClient(d.AdminSocket())
+
+	// Store all 4 new credential kinds via admin API.
+	if err := admin.SetOAuth(ctx, "openai", vault.OAuthCredential{
+		Provider:  oauth.ProviderOpenAI,
+		ClientID:  "cid-1",
+		TokenURL:  mockAPI.URL + "/oauth/token",
+		Resource:  mockAPI.URL + "/v1",
+		Access:    vault.NewSecret("stale-access"),
+		Refresh:   vault.NewSecret("old-refresh"),
+		ExpiresAt: time.Now().UTC().Add(30 * time.Second), // triggers refresh
+		Scopes:    []string{oauth.DirectTokenScope},
+	}); err != nil {
+		t.Fatalf("SetOAuth: %v", err)
+	}
+	if _, err := admin.SetSSHKey(ctx, "my-ssh", string(sshPEM)); err != nil {
+		t.Fatalf("SetSSHKey: %v", err)
+	}
+	if err := admin.SetGitHubApp(ctx, "my-gh", vault.GitHubAppCredential{
+		AppID:          "42",
+		InstallationID: "77",
+		PrivateKeyPEM:  vault.NewSecret(string(rsaPEM)),
+		APIBaseURL:     mockAPI.URL,
+	}); err != nil {
+		t.Fatalf("SetGitHubApp: %v", err)
+	}
+	if err := admin.SetAWSRole(ctx, "my-aws", vault.AWSRoleCredential{
+		AccessKeyID:     vault.NewSecret("AKIA_TEST"),
+		SecretAccessKey: vault.NewSecret("SECRET_TEST"),
+		RoleARN:         "arn:aws:iam::123456789012:role/test",
+		Region:          "eu-south-1",
+		Endpoint:        mockAPI.URL + "/sts",
+	}); err != nil {
+		t.Fatalf("SetAWSRole: %v", err)
+	}
+
+	created, err := admin.CreateSession(ctx, "full", "1h", "e2e")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if created.Env["SSH_AUTH_SOCK"] == "" || created.Env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] == "" || created.Env["GIT_CONFIG_KEY_0"] == "" {
+		t.Fatalf("expected SSH, AWS, and GitHub env bindings, got %+v", created.Env)
+	}
+
+	// 1. OpenAI OAuth refresh + pass-through.
+	req, _ := http.NewRequest(http.MethodPost, d.DataURL()+"/llm/openai/responses", nil)
+	req.Header.Set("Authorization", "Bearer "+created.Token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK || llmAuth != "Bearer refreshed-openai-access" {
+		t.Fatalf("OAuth LLM proxy failed: err=%v status=%v auth=%q", err, resp, llmAuth)
+	}
+	resp.Body.Close()
+
+	// 2. GitHub installation token endpoint.
+	req, _ = http.NewRequest(http.MethodPost, d.DataURL()+"/github/token", nil)
+	req.Header.Set("Authorization", "Bearer "+created.Token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GitHub token failed: err=%v resp=%v", err, resp)
+	}
+	var ghResp struct{ Token string `json:"token"` }
+	_ = json.NewDecoder(resp.Body).Decode(&ghResp)
+	resp.Body.Close()
+	if ghResp.Token != "ghs_end_to_end_tok" {
+		t.Fatalf("unexpected GitHub token: %q", ghResp.Token)
+	}
+
+	// 3. AWS Container Credentials endpoint using raw Authorization: vrc_... token.
+	req, _ = http.NewRequest(http.MethodGet, created.Env["AWS_CONTAINER_CREDENTIALS_FULL_URI"], nil)
+	req.Header.Set("Authorization", created.Env["AWS_CONTAINER_AUTHORIZATION_TOKEN"])
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("AWS credentials failed: err=%v resp=%v", err, resp)
+	}
+	var awsResp struct{ AccessKeyId string `json:"AccessKeyId"` }
+	_ = json.NewDecoder(resp.Body).Decode(&awsResp)
+	resp.Body.Close()
+	if awsResp.AccessKeyId != "ASIA_E2E" {
+		t.Fatalf("unexpected AWS AccessKeyId: %q", awsResp.AccessKeyId)
+	}
+
+	// 4. Revoke session -> per-session SSH socket is unlinked automatically.
+	sshSock := created.Env["SSH_AUTH_SOCK"]
+	if err := admin.RevokeSession(ctx, created.Info.ID); err != nil {
+		t.Fatalf("RevokeSession: %v", err)
+	}
+	if _, err := os.Stat(sshSock); !os.IsNotExist(err) {
+		t.Fatalf("expected SSH socket %s unlinked after revoke", sshSock)
 	}
 }

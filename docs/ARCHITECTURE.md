@@ -1,34 +1,38 @@
 # Architecture
 
-`varco` is a dual-plane local credential broker written in Go with zero external dependencies in Slice 1.
+`varco` is a dual-plane local credential broker written in Go with one direct external dependency (`golang.org/x/crypto` for SSH Agent protocol support).
 
 ## Ownership map
 
 | Package | Responsibility |
 | --- | --- |
 | `internal/keychain` | Master KEK storage (`Security.framework` on macOS, in-memory provider for tests) |
-| `internal/vault` | AEAD-encrypted secret store (HKDF-SHA256 + AES-256-GCM, atomic writes, redacted `Secret`) |
+| `internal/vault` | AEAD-encrypted secret store (HKDF-SHA256 + AES-256-GCM, atomic writes, redacted `Secret`, 5 credential kinds) |
 | `internal/policy` | Strict declarative policy loading, validation, and per-directory default bindings (`varco use`) |
-| `internal/session` | Ephemeral session capabilities (SHA-256 hashed tokens, TTL, per-minute rate limits, revocation) |
+| `internal/session` | Ephemeral and detached session capabilities (SHA-256 hashed tokens, TTL, RPM limits, revocation cleanup hooks) |
 | `internal/audit` | Append-only JSONL audit trail with strict metadata-only schema |
-| `internal/proxy` | Transparent HTTP/1.1 + HTTP/2 + SSE + WebSocket reverse proxy for `/llm/`, `/mcp/`, and `/http/` |
-| `internal/daemon` | Control plane (`admin.sock` 0600) and data plane (`127.0.0.1:7420` loopback) lifecycle |
-| `cmd/varco` | Lean daily CLI (`varco <cmd>`, `varco -p <policy> <cmd>`, `up`, `add`, `ls`, `stop`, `log`, `use`) |
+| `internal/oauth` | Single-owner OpenAI Sign in with ChatGPT OAuth (PKCE + manual paste + `singleflight` refresh) |
+| `internal/mcpbridge` | Trusted-host `stdio` to Streamable HTTP MCP worker bridge with host-only secret injection and idle reaping |
+| `internal/sshagent` | Per-session `0600` Unix-socket SSH Agent verifying remote host keys via `session-bind@openssh.com` |
+| `internal/github` | Stdlib RS256 GitHub App JWT and cached repo/permission-scoped installation token minter |
+| `internal/awssts` | Stdlib SigV4 `sts:AssumeRole` broker serving native `AWS_CONTAINER_CREDENTIALS_FULL_URI` |
+| `internal/tailscale` | Stdlib `tailscaled` LocalAPI `WhoIs` gate enforcing allowed logins/tags on non-loopback requests |
+| `internal/proxy` | Unified data-plane HTTP/SSE/WebSocket proxy and token-minting endpoints |
+| `internal/daemon` | Control plane (`admin.sock` 0600) and data plane lifecycle, per-session SSH socket wiring |
+| `cmd/varco` | Lean daily CLI (`varco <cmd>`, `varco -d`, `varco up`, `add`, `ls`, `stop`, `log`, `use`, `git-credential`) |
 
 ## Dual-plane layout
 
-- **Control plane (`<state-dir>/admin.sock`, mode `0600`):** HTTP over Unix domain socket serving admin operations (`/v1/status`, `/v1/secrets`, `/v1/sessions`, `/v1/audit`). Never listens on TCP.
-- **Data plane (`127.0.0.1:7420`, configurable via `VARCO_ADDR`):** Serves only credential-mediated traffic authenticated by an active session token:
-  - `/llm/<route>/...`: Transparent streaming proxy (SSE `FlushInterval: -1`, WebSocket `101` passthrough, raw body bytes preserved) with static API key (Slice 1) or OpenAI OAuth token (Slice 2) injection.
-  - `/mcp/<route>/...`: Remote Streamable HTTP / SSE MCP proxy with auth injection (Slice 1) and trusted-host stdio-to-HTTP MCP bridge (Slice 3).
-  - `/http/<route>/...`: Generic host-bound HTTP secret injection constrained by exact origin, allowed path prefixes, and allowed HTTP methods.
+- **Control plane (`<state-dir>/admin.sock`, mode `0600`):** HTTP over Unix domain socket serving admin operations (`/v1/status`, `/v1/secrets*`, `/v1/sessions`, `/v1/audit`). Never listens on TCP.
+- **Data plane (`127.0.0.1:7420`, or Tailscale IP with `--tailscale-allow`):** Serves only credential-mediated traffic authenticated by an active session token (and Tailscale peer check for non-loopback callers):
+  - `/llm/<route>/...`: Transparent streaming proxy (SSE `FlushInterval: -1`, raw encodings preserved) with static API key or single-owner OpenAI OAuth injection.
+  - `/mcp/<route>/...`: Remote Streamable HTTP / SSE MCP proxy or trusted-host `mcp_stdio` JSON-RPC bridge.
+  - `/http/<route>/...`: Generic host-bound HTTP secret injection constrained by origin, path prefixes, and methods.
+  - `/github/token`: Cached 1h GitHub App installation token scoped to policy repositories and permissions.
+  - `/aws/credentials`: Native `AWS_CONTAINER_CREDENTIALS_FULL_URI` JSON credentials backed by `sts:AssumeRole`.
+- **Per-session SSH Agent (`<state-dir>/ssh-<sid>.sock`, mode `0600`):** Bound strictly to one session lifecycle and removed automatically on revocation or expiry.
 
 ## Vault cryptography
 
 - One 32-byte KEK lives in macOS Keychain (`service="com.taekwondodev.varco"`, `account="vault-kek"`).
-- Every vault write generates a fresh 32-byte random salt, derives a 32-byte AES-256-GCM key via `crypto/hkdf` (SHA-256, info `"varco-vault-v1"`), encrypts the JSON payload with AAD `"varco-vault-v1"`, and writes atomically (`O_CREAT|O_EXCL` temp file + `Sync` + `Rename`, mode `0600`).
-- Because every write uses a unique HKDF-derived key, nonce exhaustion is structurally eliminated without external cryptographic dependencies.
-
-## Future topology (always-on Mac + Tailscale)
-
-The data plane is decoupled from the control plane and from CLI invocation. Moving `varco` to an always-on home Mac behind Tailscale requires only binding the data plane to the Tailscale interface with peer verification and adding `--detach` session lifetime (Slice 4), leaving the vault, policies, and adapters unchanged.
+- Every vault write generates a fresh 32-byte random salt, derives a 32-byte AES-256-GCM key via `crypto/hkdf` (SHA-256, info `"varco-vault-v1"`), encrypts the JSON payload with AAD `"varco-vault-v1"`, and writes atomically (`0600`).

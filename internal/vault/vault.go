@@ -30,6 +30,7 @@ const (
 var (
 	ErrNotFound    = errors.New("secret not found")
 	ErrInvalidName = errors.New("invalid secret name")
+	ErrWrongKind   = errors.New("unexpected credential kind")
 	validNameRE    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 )
 
@@ -65,22 +66,91 @@ func (s Secret) MarshalJSON() ([]byte, error) {
 type Kind string
 
 const (
-	KindStatic Kind = "static"
+	KindStatic    Kind = "static"
+	KindOAuth     Kind = "oauth"
+	KindSSHKey    Kind = "ssh_key"
+	KindGitHubApp Kind = "github_app"
+	KindAWSRole   Kind = "aws_role"
 )
 
 type EntryMeta struct {
 	Name      string    `json:"name"`
 	Kind      Kind      `json:"kind"`
+	Summary   string    `json:"summary,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+type OAuthCredential struct {
+	Provider  string
+	ClientID  string
+	TokenURL  string
+	Resource  string
+	Access    Secret
+	Refresh   Secret
+	ExpiresAt time.Time
+	Scopes    []string
+}
+
+type SSHKeyCredential struct {
+	PrivateKeyPEM Secret
+	Fingerprint   string
+}
+
+type GitHubAppCredential struct {
+	AppID          string
+	InstallationID string
+	PrivateKeyPEM  Secret
+	APIBaseURL     string
+}
+
+type AWSRoleCredential struct {
+	AccessKeyID     Secret
+	SecretAccessKey Secret
+	SessionToken    Secret
+	RoleARN         string
+	Region          string
+	Endpoint        string
+}
+
+type storedOAuth struct {
+	Provider  string    `json:"provider"`
+	ClientID  string    `json:"client_id"`
+	TokenURL  string    `json:"token_url,omitempty"`
+	Resource  string    `json:"resource,omitempty"`
+	Access    string    `json:"access"`
+	Refresh   string    `json:"refresh"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Scopes    []string  `json:"scopes,omitempty"`
+}
+
+type storedGitHubApp struct {
+	AppID          string `json:"app_id"`
+	InstallationID string `json:"installation_id"`
+	PrivateKeyPEM  string `json:"private_key_pem"`
+	APIBaseURL     string `json:"api_base_url,omitempty"`
+}
+
+type storedAWSRole struct {
+	AccessKeyID     string `json:"access_key_id"`
+	SecretAccessKey string `json:"secret_access_key"`
+	SessionToken    string `json:"session_token,omitempty"`
+	RoleARN         string `json:"role_arn"`
+	Region          string `json:"region"`
+	Endpoint        string `json:"endpoint,omitempty"`
+}
+
 type storedEntry struct {
-	Name      string    `json:"name"`
-	Kind      Kind      `json:"kind"`
-	Value     string    `json:"value"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Name        string           `json:"name"`
+	Kind        Kind             `json:"kind"`
+	Summary     string           `json:"summary,omitempty"`
+	Value       string           `json:"value,omitempty"`
+	Fingerprint string           `json:"fingerprint,omitempty"`
+	OAuth       *storedOAuth     `json:"oauth,omitempty"`
+	GitHubApp   *storedGitHubApp `json:"github_app,omitempty"`
+	AWSRole     *storedAWSRole   `json:"aws_role,omitempty"`
+	CreatedAt   time.Time        `json:"created_at"`
+	UpdatedAt   time.Time        `json:"updated_at"`
 }
 
 type payload struct {
@@ -174,6 +244,223 @@ func (s *Store) SetStatic(name string, value Secret) error {
 	return s.saveLocked()
 }
 
+func (s *Store) SetOAuth(name string, cred OAuthCredential) error {
+	if !validNameRE.MatchString(name) {
+		return fmt.Errorf("%w: %q", ErrInvalidName, name)
+	}
+	if cred.Provider != "openai" {
+		return fmt.Errorf("unsupported oauth provider %q (only openai is permitted)", cred.Provider)
+	}
+	if cred.ClientID == "" || cred.Access.Empty() || cred.Refresh.Empty() {
+		return errors.New("oauth credential requires client_id, access token, and refresh token")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().UTC()
+	created := now
+	if prev, ok := s.entries[name]; ok {
+		created = prev.CreatedAt
+	}
+	scopes := make([]string, len(cred.Scopes))
+	copy(scopes, cred.Scopes)
+	s.entries[name] = storedEntry{
+		Name:    name,
+		Kind:    KindOAuth,
+		Summary: "provider=" + cred.Provider,
+		OAuth: &storedOAuth{
+			Provider:  cred.Provider,
+			ClientID:  cred.ClientID,
+			TokenURL:  cred.TokenURL,
+			Resource:  cred.Resource,
+			Access:    cred.Access.Expose(),
+			Refresh:   cred.Refresh.Expose(),
+			ExpiresAt: cred.ExpiresAt.UTC(),
+			Scopes:    scopes,
+		},
+		CreatedAt: created,
+		UpdatedAt: now,
+	}
+	return s.saveLocked()
+}
+
+func (s *Store) GetOAuth(name string) (OAuthCredential, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	entry, ok := s.entries[name]
+	if !ok {
+		return OAuthCredential{}, ErrNotFound
+	}
+	if entry.Kind != KindOAuth || entry.OAuth == nil {
+		return OAuthCredential{}, fmt.Errorf("%w: %s is %s", ErrWrongKind, name, entry.Kind)
+	}
+	scopes := make([]string, len(entry.OAuth.Scopes))
+	copy(scopes, entry.OAuth.Scopes)
+	return OAuthCredential{
+		Provider:  entry.OAuth.Provider,
+		ClientID:  entry.OAuth.ClientID,
+		TokenURL:  entry.OAuth.TokenURL,
+		Resource:  entry.OAuth.Resource,
+		Access:    NewSecret(entry.OAuth.Access),
+		Refresh:   NewSecret(entry.OAuth.Refresh),
+		ExpiresAt: entry.OAuth.ExpiresAt,
+		Scopes:    scopes,
+	}, nil
+}
+
+func (s *Store) SetSSHKey(name string, cred SSHKeyCredential) error {
+	if !validNameRE.MatchString(name) {
+		return fmt.Errorf("%w: %q", ErrInvalidName, name)
+	}
+	if cred.PrivateKeyPEM.Empty() || cred.Fingerprint == "" {
+		return errors.New("ssh key credential requires private key and fingerprint")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().UTC()
+	created := now
+	if prev, ok := s.entries[name]; ok {
+		created = prev.CreatedAt
+	}
+	s.entries[name] = storedEntry{
+		Name:        name,
+		Kind:        KindSSHKey,
+		Summary:     cred.Fingerprint,
+		Value:       cred.PrivateKeyPEM.Expose(),
+		Fingerprint: cred.Fingerprint,
+		CreatedAt:   created,
+		UpdatedAt:   now,
+	}
+	return s.saveLocked()
+}
+
+func (s *Store) GetSSHKey(name string) (SSHKeyCredential, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	entry, ok := s.entries[name]
+	if !ok {
+		return SSHKeyCredential{}, ErrNotFound
+	}
+	if entry.Kind != KindSSHKey {
+		return SSHKeyCredential{}, fmt.Errorf("%w: %s is %s", ErrWrongKind, name, entry.Kind)
+	}
+	return SSHKeyCredential{
+		PrivateKeyPEM: NewSecret(entry.Value),
+		Fingerprint:   entry.Fingerprint,
+	}, nil
+}
+
+func (s *Store) SetGitHubApp(name string, cred GitHubAppCredential) error {
+	if !validNameRE.MatchString(name) {
+		return fmt.Errorf("%w: %q", ErrInvalidName, name)
+	}
+	if cred.AppID == "" || cred.InstallationID == "" || cred.PrivateKeyPEM.Empty() {
+		return errors.New("github app credential requires app_id, installation_id, and private_key_pem")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().UTC()
+	created := now
+	if prev, ok := s.entries[name]; ok {
+		created = prev.CreatedAt
+	}
+	s.entries[name] = storedEntry{
+		Name:    name,
+		Kind:    KindGitHubApp,
+		Summary: fmt.Sprintf("app=%s install=%s", cred.AppID, cred.InstallationID),
+		GitHubApp: &storedGitHubApp{
+			AppID:          cred.AppID,
+			InstallationID: cred.InstallationID,
+			PrivateKeyPEM:  cred.PrivateKeyPEM.Expose(),
+			APIBaseURL:     cred.APIBaseURL,
+		},
+		CreatedAt: created,
+		UpdatedAt: now,
+	}
+	return s.saveLocked()
+}
+
+func (s *Store) GetGitHubApp(name string) (GitHubAppCredential, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	entry, ok := s.entries[name]
+	if !ok {
+		return GitHubAppCredential{}, ErrNotFound
+	}
+	if entry.Kind != KindGitHubApp || entry.GitHubApp == nil {
+		return GitHubAppCredential{}, fmt.Errorf("%w: %s is %s", ErrWrongKind, name, entry.Kind)
+	}
+	return GitHubAppCredential{
+		AppID:          entry.GitHubApp.AppID,
+		InstallationID: entry.GitHubApp.InstallationID,
+		PrivateKeyPEM:  NewSecret(entry.GitHubApp.PrivateKeyPEM),
+		APIBaseURL:     entry.GitHubApp.APIBaseURL,
+	}, nil
+}
+
+func (s *Store) SetAWSRole(name string, cred AWSRoleCredential) error {
+	if !validNameRE.MatchString(name) {
+		return fmt.Errorf("%w: %q", ErrInvalidName, name)
+	}
+	if cred.AccessKeyID.Empty() || cred.SecretAccessKey.Empty() || cred.RoleARN == "" || cred.Region == "" {
+		return errors.New("aws role credential requires access_key_id, secret_access_key, role_arn, and region")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().UTC()
+	created := now
+	if prev, ok := s.entries[name]; ok {
+		created = prev.CreatedAt
+	}
+	s.entries[name] = storedEntry{
+		Name:    name,
+		Kind:    KindAWSRole,
+		Summary: fmt.Sprintf("region=%s role=%s", cred.Region, cred.RoleARN),
+		AWSRole: &storedAWSRole{
+			AccessKeyID:     cred.AccessKeyID.Expose(),
+			SecretAccessKey: cred.SecretAccessKey.Expose(),
+			SessionToken:    cred.SessionToken.Expose(),
+			RoleARN:         cred.RoleARN,
+			Region:          cred.Region,
+			Endpoint:        cred.Endpoint,
+		},
+		CreatedAt: created,
+		UpdatedAt: now,
+	}
+	return s.saveLocked()
+}
+
+func (s *Store) GetAWSRole(name string) (AWSRoleCredential, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	entry, ok := s.entries[name]
+	if !ok {
+		return AWSRoleCredential{}, ErrNotFound
+	}
+	if entry.Kind != KindAWSRole || entry.AWSRole == nil {
+		return AWSRoleCredential{}, fmt.Errorf("%w: %s is %s", ErrWrongKind, name, entry.Kind)
+	}
+	return AWSRoleCredential{
+		AccessKeyID:     NewSecret(entry.AWSRole.AccessKeyID),
+		SecretAccessKey: NewSecret(entry.AWSRole.SecretAccessKey),
+		SessionToken:    NewSecret(entry.AWSRole.SessionToken),
+		RoleARN:         entry.AWSRole.RoleARN,
+		Region:          entry.AWSRole.Region,
+		Endpoint:        entry.AWSRole.Endpoint,
+	}, nil
+}
+
 func (s *Store) Get(name string) (Secret, Kind, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -181,6 +468,9 @@ func (s *Store) Get(name string) (Secret, Kind, error) {
 	entry, ok := s.entries[name]
 	if !ok {
 		return Secret{}, "", ErrNotFound
+	}
+	if entry.Kind == KindOAuth && entry.OAuth != nil {
+		return NewSecret(entry.OAuth.Access), entry.Kind, nil
 	}
 	return NewSecret(entry.Value), entry.Kind, nil
 }
@@ -205,6 +495,7 @@ func (s *Store) List() []EntryMeta {
 		out = append(out, EntryMeta{
 			Name:      entry.Name,
 			Kind:      entry.Kind,
+			Summary:   entry.Summary,
 			CreatedAt: entry.CreatedAt,
 			UpdatedAt: entry.UpdatedAt,
 		})

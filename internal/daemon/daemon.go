@@ -14,21 +14,30 @@ import (
 	"time"
 
 	"github.com/taekwondodev/varco/internal/audit"
+	"github.com/taekwondodev/varco/internal/awssts"
+	"github.com/taekwondodev/varco/internal/github"
 	"github.com/taekwondodev/varco/internal/keychain"
+	"github.com/taekwondodev/varco/internal/mcpbridge"
+	"github.com/taekwondodev/varco/internal/oauth"
 	"github.com/taekwondodev/varco/internal/policy"
 	"github.com/taekwondodev/varco/internal/proxy"
 	"github.com/taekwondodev/varco/internal/session"
+	"github.com/taekwondodev/varco/internal/sshagent"
+	"github.com/taekwondodev/varco/internal/tailscale"
 	"github.com/taekwondodev/varco/internal/vault"
 )
 
 const DefaultDataAddr = "127.0.0.1:7420"
 
 type Config struct {
-	StateDir    string
-	ConfigDir   string
-	DataAddr    string
-	AdminSocket string
-	KeyProvider keychain.KeyProvider
+	StateDir        string
+	ConfigDir       string
+	DataAddr        string
+	AdminSocket     string
+	KeyProvider     keychain.KeyProvider
+	TailscaleSocket string
+	TailscaleAllow  []string
+	HTTPClient      *http.Client
 }
 
 func DefaultPaths() (stateDir, configDir string, err error) {
@@ -55,6 +64,7 @@ type Status struct {
 	ActiveSessions int      `json:"active_sessions"`
 	SecretsCount   int      `json:"secrets_count"`
 	Policies       []string `json:"policies"`
+	TailscaleAllow []string `json:"tailscale_allow,omitempty"`
 }
 
 type Daemon struct {
@@ -63,6 +73,10 @@ type Daemon struct {
 	policies  *policy.Loader
 	sessions  *session.Manager
 	audit     *audit.Logger
+	oauth     *oauth.Refresher
+	mcpBridge *mcpbridge.Manager
+	ghBroker  *github.Broker
+	awsBroker *awssts.Broker
 	adminSrv  *http.Server
 	dataSrv   *http.Server
 	adminLn   net.Listener
@@ -106,18 +120,10 @@ func Start(cfg Config) (*Daemon, error) {
 		return nil, err
 	}
 
-	polLoader := &policy.Loader{
-		PoliciesDir: filepath.Join(cfg.ConfigDir, "policies"),
-		DirMapPath:  filepath.Join(cfg.StateDir, "dir-policies.json"),
-	}
-	sessMgr := session.NewManager()
-	auditLog := audit.NewLogger(filepath.Join(cfg.StateDir, "audit.jsonl"))
-
 	if len(cfg.AdminSocket) >= 104 {
 		store.Close()
 		return nil, fmt.Errorf("admin socket path too long for macOS unix socket (%d >= 104 bytes): %s", len(cfg.AdminSocket), cfg.AdminSocket)
 	}
-	// Reject starting a second daemon against a live admin socket.
 	if isSocketAlive(cfg.AdminSocket) {
 		store.Close()
 		return nil, fmt.Errorf("varco daemon is already running on %s", cfg.AdminSocket)
@@ -144,15 +150,35 @@ func Start(cfg Config) (*Daemon, error) {
 		return nil, fmt.Errorf("listen data plane %s: %w", cfg.DataAddr, err)
 	}
 
+	polLoader := &policy.Loader{
+		PoliciesDir: filepath.Join(cfg.ConfigDir, "policies"),
+		DirMapPath:  filepath.Join(cfg.StateDir, "dir-policies.json"),
+	}
+	sessMgr := session.NewManager()
+	auditLog := audit.NewLogger(filepath.Join(cfg.StateDir, "audit.jsonl"))
+	oauthRefresher := oauth.NewRefresher(store, cfg.HTTPClient)
+	mcpMgr := mcpbridge.NewManager(store)
+	ghBroker := github.NewBroker(store, cfg.HTTPClient)
+	awsBroker := awssts.NewBroker(store, cfg.HTTPClient)
+
+	var tsGate *tailscale.Gate
+	if len(cfg.TailscaleAllow) > 0 || !isLoopbackAddr(cfg.DataAddr) {
+		tsGate = tailscale.NewGate(tailscale.NewWhoIsClient(cfg.TailscaleSocket), cfg.TailscaleAllow)
+	}
+
 	d := &Daemon{
-		cfg:      cfg,
-		vault:    store,
-		policies: polLoader,
-		sessions: sessMgr,
-		audit:    auditLog,
-		adminLn:  adminLn,
-		dataLn:   dataLn,
-		dataURL:  "http://" + dataLn.Addr().String(),
+		cfg:       cfg,
+		vault:     store,
+		policies:  polLoader,
+		sessions:  sessMgr,
+		audit:     auditLog,
+		oauth:     oauthRefresher,
+		mcpBridge: mcpMgr,
+		ghBroker:  ghBroker,
+		awsBroker: awsBroker,
+		adminLn:   adminLn,
+		dataLn:    dataLn,
+		dataURL:   "http://" + dataLn.Addr().String(),
 	}
 
 	d.adminSrv = &http.Server{
@@ -160,7 +186,13 @@ func Start(cfg Config) (*Daemon, error) {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	d.dataSrv = &http.Server{
-		Handler:           proxy.NewHandler(sessMgr, store, auditLog),
+		Handler: proxy.NewHandler(sessMgr, store, auditLog, proxy.Options{
+			OAuth:     oauthRefresher,
+			MCPBridge: mcpMgr,
+			GitHub:    ghBroker,
+			AWS:       awsBroker,
+			Tailscale: tsGate,
+		}),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
@@ -191,6 +223,7 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	d.sessions.RevokeAll()
+	d.mcpBridge.CloseAll()
 	d.vault.Close()
 	_ = os.Remove(d.cfg.AdminSocket)
 	return errors.Join(errs...)
@@ -201,6 +234,10 @@ func (d *Daemon) adminHandler() http.Handler {
 	mux.HandleFunc("GET /v1/status", d.handleStatus)
 	mux.HandleFunc("GET /v1/secrets", d.handleSecretsList)
 	mux.HandleFunc("POST /v1/secrets", d.handleSecretSet)
+	mux.HandleFunc("POST /v1/secrets/oauth", d.handleOAuthSet)
+	mux.HandleFunc("POST /v1/secrets/ssh", d.handleSSHKeySet)
+	mux.HandleFunc("POST /v1/secrets/github-app", d.handleGitHubAppSet)
+	mux.HandleFunc("POST /v1/secrets/aws-role", d.handleAWSRoleSet)
 	mux.HandleFunc("DELETE /v1/secrets/{name}", d.handleSecretDelete)
 	mux.HandleFunc("GET /v1/sessions", d.handleSessionsList)
 	mux.HandleFunc("POST /v1/sessions", d.handleSessionCreate)
@@ -219,6 +256,7 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		ActiveSessions: len(d.sessions.List()),
 		SecretsCount:   len(d.vault.List()),
 		Policies:       polNames,
+		TailscaleAllow: d.cfg.TailscaleAllow,
 	})
 }
 
@@ -242,6 +280,130 @@ func (d *Daemon) handleSecretSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "stored", "name": req.Name})
+}
+
+type setOAuthRequest struct {
+	Name      string    `json:"name"`
+	Provider  string    `json:"provider"`
+	ClientID  string    `json:"client_id"`
+	TokenURL  string    `json:"token_url,omitempty"`
+	Resource  string    `json:"resource,omitempty"`
+	Access    string    `json:"access"`
+	Refresh   string    `json:"refresh"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Scopes    []string  `json:"scopes,omitempty"`
+}
+
+func (d *Daemon) handleOAuthSet(w http.ResponseWriter, r *http.Request) {
+	var req setOAuthRequest
+	if err := decodeStrictJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	err := d.vault.SetOAuth(req.Name, vault.OAuthCredential{
+		Provider:  req.Provider,
+		ClientID:  req.ClientID,
+		TokenURL:  req.TokenURL,
+		Resource:  req.Resource,
+		Access:    vault.NewSecret(req.Access),
+		Refresh:   vault.NewSecret(req.Refresh),
+		ExpiresAt: req.ExpiresAt,
+		Scopes:    req.Scopes,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "stored", "name": req.Name, "kind": string(vault.KindOAuth)})
+}
+
+type setSSHKeyRequest struct {
+	Name          string `json:"name"`
+	PrivateKeyPEM string `json:"private_key_pem"`
+}
+
+func (d *Daemon) handleSSHKeySet(w http.ResponseWriter, r *http.Request) {
+	var req setSSHKeyRequest
+	if err := decodeStrictJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	fp, err := sshagent.ParseAndFingerprint([]byte(req.PrivateKeyPEM))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	err = d.vault.SetSSHKey(req.Name, vault.SSHKeyCredential{
+		PrivateKeyPEM: vault.NewSecret(req.PrivateKeyPEM),
+		Fingerprint:   fp,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "stored", "name": req.Name, "fingerprint": fp})
+}
+
+type setGitHubAppRequest struct {
+	Name           string `json:"name"`
+	AppID          string `json:"app_id"`
+	InstallationID string `json:"installation_id"`
+	PrivateKeyPEM  string `json:"private_key_pem"`
+	APIBaseURL     string `json:"api_base_url,omitempty"`
+}
+
+func (d *Daemon) handleGitHubAppSet(w http.ResponseWriter, r *http.Request) {
+	var req setGitHubAppRequest
+	if err := decodeStrictJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, err := github.SignAppJWT(req.AppID, []byte(req.PrivateKeyPEM), time.Now().UTC()); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	err := d.vault.SetGitHubApp(req.Name, vault.GitHubAppCredential{
+		AppID:          req.AppID,
+		InstallationID: req.InstallationID,
+		PrivateKeyPEM:  vault.NewSecret(req.PrivateKeyPEM),
+		APIBaseURL:     req.APIBaseURL,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "stored", "name": req.Name, "kind": string(vault.KindGitHubApp)})
+}
+
+type setAWSRoleRequest struct {
+	Name            string `json:"name"`
+	AccessKeyID     string `json:"access_key_id"`
+	SecretAccessKey string `json:"secret_access_key"`
+	SessionToken    string `json:"session_token,omitempty"`
+	RoleARN         string `json:"role_arn"`
+	Region          string `json:"region"`
+	Endpoint        string `json:"endpoint,omitempty"`
+}
+
+func (d *Daemon) handleAWSRoleSet(w http.ResponseWriter, r *http.Request) {
+	var req setAWSRoleRequest
+	if err := decodeStrictJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	err := d.vault.SetAWSRole(req.Name, vault.AWSRoleCredential{
+		AccessKeyID:     vault.NewSecret(req.AccessKeyID),
+		SecretAccessKey: vault.NewSecret(req.SecretAccessKey),
+		SessionToken:    vault.NewSecret(req.SessionToken),
+		RoleARN:         req.RoleARN,
+		Region:          req.Region,
+		Endpoint:        req.Endpoint,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "stored", "name": req.Name, "kind": string(vault.KindAWSRole)})
 }
 
 func (d *Daemon) handleSecretDelete(w http.ResponseWriter, r *http.Request) {
@@ -299,6 +461,33 @@ func (d *Daemon) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	sid := created.Info.ID
+	d.sessions.AttachCleanup(sid, "", func() {
+		d.ghBroker.DropSession(sid)
+		d.awsBroker.DropSession(sid)
+	})
+
+	if pol.SSH != nil {
+		sa, err := sshagent.StartSessionAgent(d.cfg.StateDir, sid, pol.Name, pol.SSH, d.sessions, d.vault, d.audit)
+		if err != nil {
+			_ = d.sessions.Revoke(sid)
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		d.sessions.AttachCleanup(sid, sa.SocketPath(), sa.Close)
+		created.Info.SSHAuthSock = sa.SocketPath()
+		created.Env["SSH_AUTH_SOCK"] = sa.SocketPath()
+	}
+
+	if pol.AWS != nil {
+		if awsCred, err := d.vault.GetAWSRole(pol.AWS.Secret); err == nil && awsCred.Region != "" {
+			if _, exists := created.Env["AWS_REGION"]; !exists {
+				created.Env["AWS_REGION"] = awsCred.Region
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -342,6 +531,18 @@ func isSocketAlive(socketPath string) bool {
 	}
 	_ = conn.Close()
 	return true
+}
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func decodeStrictJSON(r *http.Request, dst any) error {

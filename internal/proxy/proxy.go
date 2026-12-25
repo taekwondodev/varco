@@ -12,19 +12,37 @@ import (
 	"time"
 
 	"github.com/taekwondodev/varco/internal/audit"
+	"github.com/taekwondodev/varco/internal/awssts"
+	"github.com/taekwondodev/varco/internal/github"
+	"github.com/taekwondodev/varco/internal/mcpbridge"
+	"github.com/taekwondodev/varco/internal/oauth"
 	"github.com/taekwondodev/varco/internal/policy"
 	"github.com/taekwondodev/varco/internal/session"
+	"github.com/taekwondodev/varco/internal/tailscale"
 	"github.com/taekwondodev/varco/internal/vault"
 )
+
+type Options struct {
+	OAuth     *oauth.Refresher
+	MCPBridge *mcpbridge.Manager
+	GitHub    *github.Broker
+	AWS       *awssts.Broker
+	Tailscale *tailscale.Gate
+}
 
 type Handler struct {
 	sessions  *session.Manager
 	vault     *vault.Store
 	audit     *audit.Logger
+	opts      Options
 	transport http.RoundTripper
 }
 
-func NewHandler(sessions *session.Manager, store *vault.Store, logger *audit.Logger) *Handler {
+func NewHandler(sessions *session.Manager, store *vault.Store, logger *audit.Logger, opts ...Options) *Handler {
+	var merged Options
+	if len(opts) > 0 {
+		merged = opts[0]
+	}
 	tr := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -43,12 +61,33 @@ func NewHandler(sessions *session.Manager, store *vault.Store, logger *audit.Log
 		sessions:  sessions,
 		vault:     store,
 		audit:     logger,
+		opts:      merged,
 		transport: tr,
 	}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+
+	if h.opts.Tailscale != nil {
+		if _, err := h.opts.Tailscale.Authorize(r.Context(), r.RemoteAddr); err != nil {
+			h.deny(w, audit.Event{
+				Method: r.Method,
+				Target: r.RemoteAddr,
+				Reason: "tailscale_peer_denied",
+			}, http.StatusForbidden, start)
+			return
+		}
+	}
+
+	switch r.URL.Path {
+	case "/github/token":
+		h.handleGitHubToken(w, r, start)
+		return
+	case "/aws/credentials":
+		h.handleAWSCredentials(w, r, start)
+		return
+	}
 
 	adapter, routeName, remainder, rawRemainder, err := parseRoutePath(r.URL.Path, r.URL.RawPath)
 	if err != nil {
@@ -60,26 +99,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token := extractSessionToken(r)
-	sess, denyReason, ok := h.sessions.Authenticate(token)
+	sess, ok := h.authenticateRequest(w, r, adapter, routeName, remainder, start)
 	if !ok {
-		status := http.StatusUnauthorized
-		ev := audit.Event{
-			Adapter: adapter,
-			Route:   routeName,
-			Method:  r.Method,
-			Target:  remainder,
-			Reason:  denyReason,
-		}
-		if sess != nil {
-			ev.SessionID = sess.ID
-			ev.Policy = sess.Policy.Name
-		}
-		if denyReason == "rate_limit_exceeded" {
-			status = http.StatusTooManyRequests
-		}
-		h.deny(w, ev, status, start)
 		return
+	}
+
+	// Trusted-host stdio-to-HTTP MCP bridge route.
+	if adapter == "mcp" && h.opts.MCPBridge != nil {
+		if bridgeCfg, isStdio := sess.Policy.MCPStdio[routeName]; isStdio {
+			status := h.opts.MCPBridge.HandleHTTP(w, r, sess.Policy.Name, routeName, bridgeCfg)
+			dec := audit.DecisionAllow
+			reason := ""
+			if status >= 400 {
+				dec = audit.DecisionDeny
+				reason = "mcp_bridge_error"
+			}
+			_ = h.audit.Record(audit.Event{
+				SessionID: sess.ID,
+				Policy:    sess.Policy.Name,
+				Adapter:   "mcp-stdio",
+				Route:     routeName,
+				Method:    r.Method,
+				Target:    bridgeCfg.Command,
+				Decision:  dec,
+				Reason:    reason,
+				Status:    status,
+				LatencyMS: time.Since(start).Milliseconds(),
+			})
+			return
+		}
 	}
 
 	routeKey := adapter + "/" + routeName
@@ -136,7 +184,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	secret, _, err := h.vault.Get(route.Secret)
+	secret, kind, err := h.vault.Get(route.Secret)
 	if err != nil {
 		reason := "secret_lookup_failed"
 		if errors.Is(err, vault.ErrNotFound) {
@@ -152,6 +200,34 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Reason:    reason,
 		}, http.StatusServiceUnavailable, start)
 		return
+	}
+	if kind == vault.KindOAuth {
+		if h.opts.OAuth == nil {
+			h.deny(w, audit.Event{
+				SessionID: sess.ID,
+				Policy:    sess.Policy.Name,
+				Adapter:   adapter,
+				Route:     routeName,
+				Method:    r.Method,
+				Target:    route.TargetURL.Host + remainder,
+				Reason:    "oauth_refresher_unavailable",
+			}, http.StatusServiceUnavailable, start)
+			return
+		}
+		fresh, rerr := h.opts.OAuth.AccessToken(r.Context(), route.Secret)
+		if rerr != nil {
+			h.deny(w, audit.Event{
+				SessionID: sess.ID,
+				Policy:    sess.Policy.Name,
+				Adapter:   adapter,
+				Route:     routeName,
+				Method:    r.Method,
+				Target:    route.TargetURL.Host + remainder,
+				Reason:    "oauth_refresh_failed",
+			}, http.StatusBadGateway, start)
+			return
+		}
+		secret = fresh
 	}
 
 	targetPath := joinTargetPath(route.TargetURL.Path, remainder)
@@ -177,7 +253,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			injectValue := route.ResolvedAuthPrefix() + secret.Expose()
 			pr.Out.Header.Set(injectHeader, injectValue)
 		},
-		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
+		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
 			writeJSONError(rw, http.StatusBadGateway, "upstream request failed")
 		},
 	}
@@ -195,6 +271,149 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Status:    statusRec.status,
 		LatencyMS: time.Since(start).Milliseconds(),
 	})
+}
+
+func (h *Handler) handleGitHubToken(w http.ResponseWriter, r *http.Request, start time.Time) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		h.deny(w, audit.Event{
+			Adapter: "github",
+			Route:   "token",
+			Method:  r.Method,
+			Target:  "/github/token",
+			Reason:  "method_not_allowed",
+		}, http.StatusMethodNotAllowed, start)
+		return
+	}
+	sess, ok := h.authenticateRequest(w, r, "github", "token", "/github/token", start)
+	if !ok {
+		return
+	}
+	if sess.Policy.GitHub == nil || h.opts.GitHub == nil {
+		h.deny(w, audit.Event{
+			SessionID: sess.ID,
+			Policy:    sess.Policy.Name,
+			Adapter:   "github",
+			Route:     "token",
+			Method:    r.Method,
+			Target:    "github.com",
+			Reason:    "github_not_allowed",
+		}, http.StatusForbidden, start)
+		return
+	}
+
+	tok, err := h.opts.GitHub.MintToken(r.Context(), sess.ID, sess.Policy.GitHub)
+	if err != nil {
+		h.deny(w, audit.Event{
+			SessionID: sess.ID,
+			Policy:    sess.Policy.Name,
+			Adapter:   "github",
+			Route:     "token",
+			Method:    r.Method,
+			Target:    "github.com",
+			Reason:    "github_mint_failed",
+		}, http.StatusBadGateway, start)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(tok)
+
+	_ = h.audit.Record(audit.Event{
+		SessionID: sess.ID,
+		Policy:    sess.Policy.Name,
+		Adapter:   "github",
+		Route:     "token",
+		Method:    r.Method,
+		Target:    "github.com:" + strings.Join(tok.Repositories, ","),
+		Decision:  audit.DecisionAllow,
+		Status:    http.StatusOK,
+		LatencyMS: time.Since(start).Milliseconds(),
+	})
+}
+
+func (h *Handler) handleAWSCredentials(w http.ResponseWriter, r *http.Request, start time.Time) {
+	if r.Method != http.MethodGet {
+		h.deny(w, audit.Event{
+			Adapter: "aws",
+			Route:   "credentials",
+			Method:  r.Method,
+			Target:  "/aws/credentials",
+			Reason:  "method_not_allowed",
+		}, http.StatusMethodNotAllowed, start)
+		return
+	}
+	sess, ok := h.authenticateRequest(w, r, "aws", "credentials", "/aws/credentials", start)
+	if !ok {
+		return
+	}
+	if sess.Policy.AWS == nil || h.opts.AWS == nil {
+		h.deny(w, audit.Event{
+			SessionID: sess.ID,
+			Policy:    sess.Policy.Name,
+			Adapter:   "aws",
+			Route:     "credentials",
+			Method:    r.Method,
+			Target:    "sts",
+			Reason:    "aws_not_allowed",
+		}, http.StatusForbidden, start)
+		return
+	}
+
+	creds, roleARN, err := h.opts.AWS.AssumeRole(r.Context(), sess.ID, sess.Policy.AWS)
+	if err != nil {
+		h.deny(w, audit.Event{
+			SessionID: sess.ID,
+			Policy:    sess.Policy.Name,
+			Adapter:   "aws",
+			Route:     "credentials",
+			Method:    r.Method,
+			Target:    roleARN,
+			Reason:    "aws_sts_failed",
+		}, http.StatusBadGateway, start)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(creds)
+
+	_ = h.audit.Record(audit.Event{
+		SessionID: sess.ID,
+		Policy:    sess.Policy.Name,
+		Adapter:   "aws",
+		Route:     "credentials",
+		Method:    r.Method,
+		Target:    roleARN,
+		Decision:  audit.DecisionAllow,
+		Status:    http.StatusOK,
+		LatencyMS: time.Since(start).Milliseconds(),
+	})
+}
+
+func (h *Handler) authenticateRequest(w http.ResponseWriter, r *http.Request, adapter, routeName, target string, start time.Time) (*session.Session, bool) {
+	token := extractSessionToken(r)
+	sess, denyReason, ok := h.sessions.Authenticate(token)
+	if !ok {
+		status := http.StatusUnauthorized
+		ev := audit.Event{
+			Adapter: adapter,
+			Route:   routeName,
+			Method:  r.Method,
+			Target:  target,
+			Reason:  denyReason,
+		}
+		if sess != nil {
+			ev.SessionID = sess.ID
+			ev.Policy = sess.Policy.Name
+		}
+		if denyReason == "rate_limit_exceeded" {
+			status = http.StatusTooManyRequests
+		}
+		h.deny(w, ev, status, start)
+		return nil, false
+	}
+	return sess, true
 }
 
 func (h *Handler) deny(w http.ResponseWriter, ev audit.Event, status int, start time.Time) {
@@ -272,12 +491,16 @@ func extractSessionToken(r *http.Request) string {
 	if tok := strings.TrimSpace(r.Header.Get("X-Varco-Token")); tok != "" {
 		return tok
 	}
-	if auth := r.Header.Get("Authorization"); auth != "" {
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
 		if strings.HasPrefix(auth, "Bearer ") {
 			return strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 		}
 		if strings.HasPrefix(auth, "bearer ") {
 			return strings.TrimSpace(strings.TrimPrefix(auth, "bearer "))
+		}
+		// AWS_CONTAINER_AUTHORIZATION_TOKEN sends the raw token directly in Authorization.
+		if strings.HasPrefix(auth, session.TokenPrefix) {
+			return auth
 		}
 	}
 	if key := strings.TrimSpace(r.Header.Get("X-Api-Key")); key != "" {

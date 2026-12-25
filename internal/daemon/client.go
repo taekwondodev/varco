@@ -46,6 +46,53 @@ func (c *Client) SetSecret(ctx context.Context, name, value string) error {
 	return c.do(ctx, http.MethodPost, "/v1/secrets", setSecretRequest{Name: name, Value: value}, nil)
 }
 
+func (c *Client) SetOAuth(ctx context.Context, name string, cred vault.OAuthCredential) error {
+	return c.do(ctx, http.MethodPost, "/v1/secrets/oauth", setOAuthRequest{
+		Name:      name,
+		Provider:  cred.Provider,
+		ClientID:  cred.ClientID,
+		TokenURL:  cred.TokenURL,
+		Resource:  cred.Resource,
+		Access:    cred.Access.Expose(),
+		Refresh:   cred.Refresh.Expose(),
+		ExpiresAt: cred.ExpiresAt,
+		Scopes:    cred.Scopes,
+	}, nil)
+}
+
+func (c *Client) SetSSHKey(ctx context.Context, name, privateKeyPEM string) (string, error) {
+	var out struct {
+		Fingerprint string `json:"fingerprint"`
+	}
+	err := c.do(ctx, http.MethodPost, "/v1/secrets/ssh", setSSHKeyRequest{
+		Name:          name,
+		PrivateKeyPEM: privateKeyPEM,
+	}, &out)
+	return out.Fingerprint, err
+}
+
+func (c *Client) SetGitHubApp(ctx context.Context, name string, cred vault.GitHubAppCredential) error {
+	return c.do(ctx, http.MethodPost, "/v1/secrets/github-app", setGitHubAppRequest{
+		Name:           name,
+		AppID:          cred.AppID,
+		InstallationID: cred.InstallationID,
+		PrivateKeyPEM:  cred.PrivateKeyPEM.Expose(),
+		APIBaseURL:     cred.APIBaseURL,
+	}, nil)
+}
+
+func (c *Client) SetAWSRole(ctx context.Context, name string, cred vault.AWSRoleCredential) error {
+	return c.do(ctx, http.MethodPost, "/v1/secrets/aws-role", setAWSRoleRequest{
+		Name:            name,
+		AccessKeyID:     cred.AccessKeyID.Expose(),
+		SecretAccessKey: cred.SecretAccessKey.Expose(),
+		SessionToken:    cred.SessionToken.Expose(),
+		RoleARN:         cred.RoleARN,
+		Region:          cred.Region,
+		Endpoint:        cred.Endpoint,
+	}, nil)
+}
+
 func (c *Client) ListSecrets(ctx context.Context) ([]vault.EntryMeta, error) {
 	var out []vault.EntryMeta
 	err := c.do(ctx, http.MethodGet, "/v1/secrets", nil, &out)

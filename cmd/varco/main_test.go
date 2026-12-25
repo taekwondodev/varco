@@ -72,4 +72,16 @@ func TestCLIExecInjectsSessionEnvAndRevokesOnExit(t *testing.T) {
 	if len(sessions) != 0 {
 		t.Fatalf("expected 0 active sessions after child exit, got %d", len(sessions))
 	}
+
+	// Detached session (-d) must stay alive after CLI returns until explicitly revoked.
+	if code := run([]string{"-d", "-p", "default", "--ttl", "30m", "--label", "remote-box", "--json"}); code != 0 {
+		t.Fatalf("detached session creation returned %d, want 0", code)
+	}
+	sessions, err = client.ListSessions(context.Background())
+	if err != nil || len(sessions) != 1 || sessions[0].Label != "remote-box" {
+		t.Fatalf("expected 1 detached session, got %+v err=%v", sessions, err)
+	}
+	if code := run([]string{"stop", sessions[0].ID}); code != 0 {
+		t.Fatalf("varco stop returned %d, want 0", code)
+	}
 }

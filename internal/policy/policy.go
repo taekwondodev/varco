@@ -80,12 +80,45 @@ func (r *Route) AllowsPath(cleanPath string) bool {
 	return false
 }
 
+type MCPStdio struct {
+	Command     string            `json:"command"`
+	Args        []string          `json:"args,omitempty"`
+	EnvSecrets  map[string]string `json:"env_secrets,omitempty"`
+	EnvLiterals map[string]string `json:"env,omitempty"`
+	WorkDir     string            `json:"workdir,omitempty"`
+	IdleTimeout string            `json:"idle_timeout,omitempty"`
+
+	ParsedIdleTimeout time.Duration `json:"-"`
+}
+
+type SSHGrant struct {
+	Keys            []string `json:"keys"`
+	AllowedHostKeys []string `json:"allowed_host_keys,omitempty"`
+	AllowUnbound    bool     `json:"allow_unbound,omitempty"`
+}
+
+type GitHubGrant struct {
+	Secret       string            `json:"secret"`
+	Repositories []string          `json:"repositories,omitempty"`
+	Permissions  map[string]string `json:"permissions,omitempty"`
+}
+
+type AWSGrant struct {
+	Secret          string          `json:"secret"`
+	SessionPolicy   json.RawMessage `json:"session_policy,omitempty"`
+	DurationSeconds int             `json:"duration_seconds,omitempty"`
+}
+
 type Policy struct {
-	Name         string            `json:"name"`
-	DefaultTTL   string            `json:"default_ttl,omitempty"`
-	RateLimitRPM int               `json:"rate_limit_rpm,omitempty"`
-	Env          map[string]string `json:"env,omitempty"`
-	Routes       map[string]*Route `json:"routes"`
+	Name         string               `json:"name"`
+	DefaultTTL   string               `json:"default_ttl,omitempty"`
+	RateLimitRPM int                  `json:"rate_limit_rpm,omitempty"`
+	Env          map[string]string    `json:"env,omitempty"`
+	Routes       map[string]*Route    `json:"routes,omitempty"`
+	MCPStdio     map[string]*MCPStdio `json:"mcp_stdio,omitempty"`
+	SSH          *SSHGrant            `json:"ssh,omitempty"`
+	GitHub       *GitHubGrant         `json:"github,omitempty"`
+	AWS          *AWSGrant            `json:"aws,omitempty"`
 
 	ParsedTTL time.Duration `json:"-"`
 }
@@ -128,9 +161,10 @@ func (p *Policy) Validate() error {
 			return fmt.Errorf("empty env binding for %q", k)
 		}
 	}
-	if len(p.Routes) == 0 {
-		return errors.New("policy must declare at least one route")
+	if len(p.Routes) == 0 && len(p.MCPStdio) == 0 && p.SSH == nil && p.GitHub == nil && p.AWS == nil {
+		return errors.New("policy must declare at least one route or capability grant")
 	}
+
 	for key, route := range p.Routes {
 		if !validRouteKeyRE.MatchString(key) {
 			return fmt.Errorf("invalid route key %q (expected llm|mcp|http/<name>)", key)
@@ -170,6 +204,68 @@ func (p *Policy) Validate() error {
 			}
 		}
 	}
+
+	for name, bridge := range p.MCPStdio {
+		if !validPolicyNameRE.MatchString(name) {
+			return fmt.Errorf("invalid mcp_stdio name %q", name)
+		}
+		if bridge == nil || strings.TrimSpace(bridge.Command) == "" {
+			return fmt.Errorf("mcp_stdio %q requires a command", name)
+		}
+		if _, collision := p.Routes["mcp/"+name]; collision {
+			return fmt.Errorf("mcp_stdio %q conflicts with remote route mcp/%s", name, name)
+		}
+		for envKey, secretName := range bridge.EnvSecrets {
+			if !validEnvKeyRE.MatchString(envKey) || strings.TrimSpace(secretName) == "" {
+				return fmt.Errorf("mcp_stdio %q has invalid env_secrets entry %q", name, envKey)
+			}
+		}
+		for envKey := range bridge.EnvLiterals {
+			if !validEnvKeyRE.MatchString(envKey) {
+				return fmt.Errorf("mcp_stdio %q has invalid env key %q", name, envKey)
+			}
+		}
+		if bridge.IdleTimeout == "" {
+			bridge.ParsedIdleTimeout = 10 * time.Minute
+		} else {
+			d, err := time.ParseDuration(bridge.IdleTimeout)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("mcp_stdio %q has invalid idle_timeout %q", name, bridge.IdleTimeout)
+			}
+			bridge.ParsedIdleTimeout = d
+		}
+	}
+
+	if p.SSH != nil {
+		if len(p.SSH.Keys) == 0 {
+			return errors.New("ssh grant requires at least one key name")
+		}
+		if !p.SSH.AllowUnbound && len(p.SSH.AllowedHostKeys) == 0 {
+			return errors.New("ssh grant requires allowed_host_keys unless allow_unbound is true")
+		}
+	}
+
+	if p.GitHub != nil {
+		if strings.TrimSpace(p.GitHub.Secret) == "" {
+			return errors.New("github grant requires a secret name")
+		}
+	}
+
+	if p.AWS != nil {
+		if strings.TrimSpace(p.AWS.Secret) == "" {
+			return errors.New("aws grant requires a secret name")
+		}
+		if p.AWS.DurationSeconds != 0 && (p.AWS.DurationSeconds < 900 || p.AWS.DurationSeconds > 43200) {
+			return fmt.Errorf("aws duration_seconds %d must be between 900 and 43200", p.AWS.DurationSeconds)
+		}
+		if len(p.AWS.SessionPolicy) > 0 {
+			var check map[string]any
+			if err := json.Unmarshal(p.AWS.SessionPolicy, &check); err != nil {
+				return fmt.Errorf("aws session_policy must be valid JSON object: %w", err)
+			}
+		}
+	}
+
 	return nil
 }
 
