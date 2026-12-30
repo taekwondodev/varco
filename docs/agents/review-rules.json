@@ -1,0 +1,17 @@
+{
+  "checks": [
+    "make check"
+  ],
+  "critical_paths": [
+    "internal/vault/**",
+    "internal/keychain/**",
+    "internal/session/**",
+    "internal/proxy/**",
+    "internal/daemon/**",
+    "internal/oauth/**",
+    "internal/sshagent/**",
+    "internal/github/**",
+    "internal/awssts/**",
+    "internal/tailscale/**"
+  ]
+}

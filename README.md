@@ -61,5 +61,5 @@ printf '%s' "$MY_TOKEN" | ./varco add linear-token --stdin
 
 - [Architecture](docs/ARCHITECTURE.md): ownership boundaries, crypto design, dual-plane layout
 - [Security](SECURITY.md): trust boundary, invariants, and accepted limits
-- [Specification](docs/SPEC.md): implemented slices and adapter interfaces
+- [Specification](docs/SPEC.md): implemented slices and scope
 - [AGENTS.md](AGENTS.md): contributor agent instructions

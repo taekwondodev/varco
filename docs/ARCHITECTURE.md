@@ -20,7 +20,7 @@
 | `internal/service` | macOS LaunchAgent `.plist` rendering and `launchctl` bootstrap/bootout helpers |
 | `internal/proxy` | Unified data-plane HTTP/SSE/WebSocket proxy and token-minting endpoints |
 | `internal/daemon` | Control plane (`admin.sock` 0600) and data plane lifecycle, per-session SSH socket wiring, policy checks |
-| `cmd/varco` | Lean daily CLI (`varco <cmd>`, `varco -d`, `up`, `down`, `check`, `service`, `add`, `ls`, `stop`, `log`, `use`, `git-credential`) |
+| `cmd/varco` | Lean daily CLI (`varco <cmd>`, `varco -d`) and admin subcommands |
 
 ## Dual-plane layout
 
