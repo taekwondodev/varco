@@ -10,8 +10,8 @@
 ## Secret handling
 
 - Never pass secrets via CLI arguments (`argv`) or log raw secret values, auth headers, or request/response bodies.
-- Preserve the invariants in [SECURITY.md](SECURITY.md#security-invariants) (redacted `vault.Secret`, hashed session tokens, `admin.sock`-only control plane).
+- Preserve the invariants in [the threat model](docs/THREAT_MODEL.md#security-invariants) (redacted `vault.Secret`, hashed session tokens, `admin.sock`-only control plane).
 
 ## Reference map
 
-[Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md) · [Specification](docs/SPEC.md)
+[Architecture](docs/ARCHITECTURE.md) · [Threat model](docs/THREAT_MODEL.md) · [Security policy](SECURITY.md) · [Specification](docs/SPEC.md)

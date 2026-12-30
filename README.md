@@ -18,6 +18,11 @@ Running coding agents or isolated sandboxes should not require copying long-live
 - **AWS STS:** stdlib SigV4 `sts:AssumeRole` serving `AWS_CONTAINER_CREDENTIALS_FULL_URI` with inline session policies and `SourceIdentity`.
 - **Always-on Mac + Tailscale ready:** optional Tailscale `WhoIs` peer allowlist on non-loopback listeners and `varco -d` detached sessions.
 
+## Requirements
+
+- macOS only: the vault master key lives in the macOS Keychain (cgo required). Other platforms build but cannot open the vault.
+- Go 1.27 or newer to build from source.
+
 ## Quick start
 
 ```sh
@@ -60,6 +65,11 @@ printf '%s' "$MY_TOKEN" | ./varco add linear-token --stdin
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md): ownership boundaries, crypto design, dual-plane layout
-- [Security](SECURITY.md): trust boundary, invariants, and accepted limits
+- [Threat model](docs/THREAT_MODEL.md): trust boundary, invariants, and accepted limits
+- [Security policy](SECURITY.md): how to report a vulnerability
 - [Specification](docs/SPEC.md): implemented slices and scope
 - [AGENTS.md](AGENTS.md): contributor agent instructions
+
+## License
+
+[MIT](LICENSE)
