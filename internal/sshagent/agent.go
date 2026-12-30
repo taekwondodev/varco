@@ -57,15 +57,15 @@ func ParseHostKeyAllowlist(entries []string) (map[string]struct{}, error) {
 }
 
 type SessionAgent struct {
-	socketPath      string
-	ln              net.Listener
-	sessionID       string
-	policyName      string
-	grant           *policy.SSHGrant
-	allowedHostFPs  map[string]struct{}
-	sessions        *session.Manager
-	vault           *vault.Store
-	audit           *audit.Logger
+	socketPath     string
+	ln             net.Listener
+	sessionID      string
+	policyName     string
+	grant          *policy.SSHGrant
+	allowedHostFPs map[string]struct{}
+	sessions       *session.Manager
+	vault          *vault.Store
+	audit          *audit.Logger
 
 	mu     sync.Mutex
 	closed bool
@@ -269,10 +269,11 @@ func (c *connAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Si
 
 // Extension implements OpenSSH's session-bind@openssh.com verification.
 // Wire format (PROTOCOL.agent):
-//   string hostkey
-//   string session_identifier
-//   string signature
-//   bool   is_forwarding
+//
+//	string hostkey
+//	string session_identifier
+//	string signature
+//	bool   is_forwarding
 func (c *connAgent) Extension(extensionType string, contents []byte) ([]byte, error) {
 	if extensionType != SessionBindExtension {
 		return nil, agent.ErrExtensionUnsupported
@@ -305,11 +306,11 @@ func (c *connAgent) Extension(extensionType string, contents []byte) ([]byte, er
 	return nil, nil
 }
 
-func (c *connAgent) Add(agent.AddedKey) error { return ErrReadOnlyAgent }
-func (c *connAgent) Remove(ssh.PublicKey) error { return ErrReadOnlyAgent }
-func (c *connAgent) RemoveAll() error { return ErrReadOnlyAgent }
-func (c *connAgent) Lock([]byte) error { return ErrReadOnlyAgent }
-func (c *connAgent) Unlock([]byte) error { return ErrReadOnlyAgent }
+func (c *connAgent) Add(agent.AddedKey) error       { return ErrReadOnlyAgent }
+func (c *connAgent) Remove(ssh.PublicKey) error     { return ErrReadOnlyAgent }
+func (c *connAgent) RemoveAll() error               { return ErrReadOnlyAgent }
+func (c *connAgent) Lock([]byte) error              { return ErrReadOnlyAgent }
+func (c *connAgent) Unlock([]byte) error            { return ErrReadOnlyAgent }
 func (c *connAgent) Signers() ([]ssh.Signer, error) { return nil, ErrReadOnlyAgent }
 
 func (c *connAgent) record(dec audit.Decision, target, reason string, start time.Time) {

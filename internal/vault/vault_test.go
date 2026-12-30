@@ -22,9 +22,10 @@ func TestSecretRedaction(t *testing.T) {
 	for label, rendered := range map[string]string{
 		"String":   s.String(),
 		"GoString": s.GoString(),
-		"%s":       fmt.Sprintf("%s", s),
-		"%v":       fmt.Sprintf("%v", s),
-		"%#v":      fmt.Sprintf("%#v", s),
+		//lint:ignore S1025 deliberately exercises fmt's %s path, not String() directly
+		"%s":  fmt.Sprintf("%s", s),
+		"%v":  fmt.Sprintf("%v", s),
+		"%#v": fmt.Sprintf("%#v", s),
 	} {
 		if strings.Contains(rendered, raw) {
 			t.Fatalf("%s leaked raw secret: %q", label, rendered)
