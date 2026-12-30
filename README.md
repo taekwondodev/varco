@@ -11,7 +11,7 @@ Running coding agents or isolated sandboxes should not require copying long-live
 ## Features
 
 - **LLM & Generic HTTP proxy** (`/llm/*`, `/http/*`): transparent HTTP/1.1 + HTTP/2 + SSE streaming pass-through with host-, path-, and method-bound secret injection.
-- **OpenAI OAuth (`openai` only):** single-owner Sign in with ChatGPT PKCE flow + `singleflight` token refresh (Anthropic and Google consumer OAuth are explicitly excluded).
+- **OpenAI OAuth (`openai` only, experimental, see [below](#openai-sign-in-with-chatgpt-experimental)):** single-owner Sign in with ChatGPT PKCE flow + `singleflight` token refresh (Anthropic and Google consumer OAuth are explicitly excluded).
 - **MCP credentials (`/mcp/*`):** remote HTTP/SSE MCP proxy (e.g. Linear) plus trusted-host `stdio -> Streamable HTTP` bridge (e.g. Google Workspace) keeping MCP secrets off the session side.
 - **Scoped SSH Agent:** per-session `0600` Unix socket (`SSH_AUTH_SOCK`) verifying remote host keys via OpenSSH `session-bind@openssh.com`.
 - **GitHub App tokens:** RS256 JWT minting 1h repo- and permission-scoped installation tokens + native `varco git-credential` helper.
@@ -61,6 +61,10 @@ printf '%s' "$MY_TOKEN" | ./varco add linear-token --stdin
 ./varco stop --all
 ./varco log
 ```
+
+## OpenAI Sign in with ChatGPT (experimental)
+
+`varco add openai` is experimental. `varco` is an independent project and is not affiliated with, sponsored, or endorsed by OpenAI. The feature uses OpenAI's documented Sign in with ChatGPT flow and is subject to the [Sign in with ChatGPT Terms](https://openai.com/policies/sign-in-with-chatgpt-terms/), the [Terms of Use](https://openai.com/policies/row-terms-of-use/), and the [Usage Policies](https://openai.com/policies/usage-policies/). Those terms limit plan usage to the connected application, and OpenAI has not confirmed that brokering requests for other local tools is permitted. Use it at your own risk, only with your own account on machines you control; requests count against your ChatGPT plan limits and OpenAI may suspend access. A Platform API key avoids these restrictions: store it under another name (`printf '%s' "$OPENAI_API_KEY" | varco add openai-key --stdin`, since `varco add openai` always starts the OAuth flow) and set that name as the `secret` of the `llm/openai` route. Tracked in [#2](https://github.com/taekwondodev/varco/issues/2).
 
 ## Documentation
 
