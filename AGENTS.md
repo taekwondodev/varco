@@ -14,4 +14,4 @@
 
 ## Reference map
 
-[Architecture](docs/ARCHITECTURE.md) · [Threat model](docs/THREAT_MODEL.md) · [Security policy](SECURITY.md) · [Specification](docs/SPEC.md)
+[Architecture](docs/ARCHITECTURE.md) · [Threat model](docs/THREAT_MODEL.md) · [Security policy](SECURITY.md) · [Decisions](docs/adr/)

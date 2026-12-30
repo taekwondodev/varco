@@ -26,6 +26,7 @@ func TestProxyInjectionScopeRedirectAndAuditRedaction(t *testing.T) {
 	var gotAuth string
 	var gotUA string
 	var gotVarcoHeader string
+	var gotProxyAuth string
 	var gotPath string
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -36,6 +37,7 @@ func TestProxyInjectionScopeRedirectAndAuditRedaction(t *testing.T) {
 		gotAuth = r.Header.Get("Authorization")
 		gotUA = r.Header.Get("User-Agent")
 		gotVarcoHeader = r.Header.Get("X-Varco-Token")
+		gotProxyAuth = r.Header.Get("Proxy-Authorization")
 		gotPath = r.URL.Path
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
@@ -99,6 +101,8 @@ func TestProxyInjectionScopeRedirectAndAuditRedaction(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+created.Token)
 	req.Header.Set("X-Varco-Token", created.Token)
 	req.Header.Set("User-Agent", "pi-client/1.11.0")
+	// Origin-form routes ignore Proxy-Authorization and never forward it.
+	req.Header.Set("Proxy-Authorization", "Basic dmFyY286bm90LWEtdG9rZW4=")
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("POST /llm/openai/responses: %v", err)
@@ -115,6 +119,9 @@ func TestProxyInjectionScopeRedirectAndAuditRedaction(t *testing.T) {
 	}
 	if gotVarcoHeader != "" {
 		t.Fatalf("X-Varco-Token leaked upstream: %q", gotVarcoHeader)
+	}
+	if gotProxyAuth != "" {
+		t.Fatalf("Proxy-Authorization leaked upstream: %q", gotProxyAuth)
 	}
 	if gotPath != "/v1/responses" {
 		t.Fatalf("upstream path = %q, want /v1/responses", gotPath)

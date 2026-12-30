@@ -238,7 +238,12 @@ func (d *Daemon) Done() <-chan struct{} {
 func (d *Daemon) Shutdown(ctx context.Context) error {
 	var shutdownErr error
 	d.shutdownOnce.Do(func() {
+		// Revoke first: session cleanups close hijacked egress tunnels and
+		// cancel in-flight egress forwards, which dataSrv.Shutdown would
+		// otherwise wait on (or never see, for hijacked connections).
+		d.sessions.RevokeAll()
 		errs := []error{shutdownServer(ctx, d.dataSrv), shutdownServer(ctx, d.adminSrv)}
+		// Sessions created over admin.sock while the servers drained.
 		d.sessions.RevokeAll()
 		d.mcpBridge.CloseAll()
 		d.vault.Close()

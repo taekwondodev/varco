@@ -1,11 +1,13 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"path"
 	"strings"
@@ -36,6 +38,12 @@ type Handler struct {
 	audit     *audit.Logger
 	opts      Options
 	transport http.RoundTripper
+	tunnels   *tunnelRegistry
+
+	// Egress seams: production uses the system resolver and the hard-coded
+	// blocklist; only package tests replace them.
+	egressLookup  func(ctx context.Context, host string) ([]netip.Addr, error)
+	egressBlocked func(netip.Addr) bool
 }
 
 func NewHandler(sessions *session.Manager, store *vault.Store, logger *audit.Logger, opts ...Options) *Handler {
@@ -63,14 +71,24 @@ func NewHandler(sessions *session.Manager, store *vault.Store, logger *audit.Log
 		audit:     logger,
 		opts:      merged,
 		transport: tr,
+		tunnels:   newTunnelRegistry(),
+
+		egressLookup:  defaultEgressLookup,
+		egressBlocked: isBlockedEgressAddr,
 	}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	egress := isEgressRequest(r)
 
 	if h.opts.Tailscale != nil {
 		if _, err := h.opts.Tailscale.Authorize(r.Context(), r.RemoteAddr); err != nil {
+			if egress {
+				target, _ := parseEgressTarget(r)
+				h.denyEgress(w, r, audit.Event{Adapter: egressAdapter, Method: r.Method, Target: target.String()}, http.StatusForbidden, "tailscale_peer_denied", start)
+				return
+			}
 			h.deny(w, audit.Event{
 				Method: r.Method,
 				Target: r.RemoteAddr,
@@ -78,6 +96,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}, http.StatusForbidden, start)
 			return
 		}
+	}
+
+	if egress {
+		h.serveEgress(w, r, start)
+		return
 	}
 
 	switch r.URL.Path {

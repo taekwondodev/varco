@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -109,6 +110,150 @@ type AWSGrant struct {
 	DurationSeconds int             `json:"duration_seconds,omitempty"`
 }
 
+// EgressGrant allows forward-proxy egress (CONNECT and absolute-form HTTP)
+// to an explicit host and port allowlist. Nothing is injected on egress.
+type EgressGrant struct {
+	AllowHosts []string `json:"allow_hosts"`
+	AllowPorts []int    `json:"allow_ports,omitempty"`
+}
+
+// DefaultEgressPorts applies when a grant omits allow_ports.
+var DefaultEgressPorts = []int{443}
+
+// NormalizeEgressHost lowercases host and strips one trailing dot.
+func NormalizeEgressHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(host), ".")
+}
+
+// AllowsHost reports whether host matches an allow_hosts entry. An exact
+// entry matches only itself; "*.example.com" matches exactly one extra label.
+func (g *EgressGrant) AllowsHost(host string) bool {
+	host = NormalizeEgressHost(host)
+	for _, pattern := range g.AllowHosts {
+		if suffix, ok := strings.CutPrefix(pattern, "*."); ok {
+			label, rest, found := strings.Cut(host, ".")
+			if found && rest == suffix && validHostLabel(label) {
+				return true
+			}
+			continue
+		}
+		if host == pattern {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *EgressGrant) AllowsPort(port int) bool {
+	return slices.Contains(g.AllowPorts, port)
+}
+
+func (g *EgressGrant) validate() error {
+	if len(g.AllowHosts) == 0 {
+		return errors.New("egress grant requires a non-empty allow_hosts")
+	}
+	for i, raw := range g.AllowHosts {
+		normalized, err := normalizeEgressPattern(raw)
+		if err != nil {
+			return fmt.Errorf("egress allow_hosts entry %q: %w", raw, err)
+		}
+		g.AllowHosts[i] = normalized
+	}
+	if g.AllowPorts == nil {
+		g.AllowPorts = slices.Clone(DefaultEgressPorts)
+	} else if len(g.AllowPorts) == 0 {
+		return errors.New("egress allow_ports must not be empty (omit it to default to [443])")
+	}
+	for _, port := range g.AllowPorts {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("egress allow_ports entry %d must be between 1 and 65535", port)
+		}
+	}
+	return nil
+}
+
+func normalizeEgressPattern(raw string) (string, error) {
+	switch {
+	case raw == "":
+		return "", errors.New("must not be empty")
+	case strings.Contains(raw, "://"):
+		return "", errors.New("must not contain a scheme")
+	case strings.Contains(raw, "@"):
+		return "", errors.New("must not contain userinfo")
+	case strings.ContainsAny(raw, "/?#"):
+		return "", errors.New("must not contain a path")
+	case strings.HasPrefix(raw, "["):
+		return "", errors.New("IP literals are not allowed")
+	}
+	if _, err := netip.ParseAddr(raw); err == nil {
+		return "", errors.New("IP literals are not allowed")
+	}
+	if strings.Contains(raw, ":") {
+		return "", errors.New("must not contain a port (use allow_ports)")
+	}
+
+	host := NormalizeEgressHost(raw)
+	if host == "*" {
+		return "", errors.New("bare * is not allowed")
+	}
+	base, wildcard := strings.CutPrefix(host, "*.")
+	if strings.Contains(base, "*") {
+		return "", errors.New("* is allowed only as a single leading *. label")
+	}
+	labels := strings.Split(base, ".")
+	if wildcard && len(labels) < 2 {
+		return "", errors.New("wildcard requires at least two labels after *.")
+	}
+	if len(base) > 253 {
+		return "", errors.New("hostname is too long")
+	}
+	for _, label := range labels {
+		if !validHostLabel(label) {
+			return "", fmt.Errorf("invalid hostname label %q", label)
+		}
+	}
+	if isAllDigits(labels[len(labels)-1]) {
+		return "", errors.New("IP literals are not allowed")
+	}
+	return host, nil
+}
+
+// ValidHostname reports whether a normalized host is a syntactically valid
+// DNS name of at most 253 bytes.
+func ValidHostname(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if !validHostLabel(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func validHostLabel(label string) bool {
+	if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
 type Policy struct {
 	Name         string               `json:"name"`
 	DefaultTTL   string               `json:"default_ttl,omitempty"`
@@ -119,6 +264,7 @@ type Policy struct {
 	SSH          *SSHGrant            `json:"ssh,omitempty"`
 	GitHub       *GitHubGrant         `json:"github,omitempty"`
 	AWS          *AWSGrant            `json:"aws,omitempty"`
+	Egress       *EgressGrant         `json:"egress,omitempty"`
 
 	ParsedTTL time.Duration `json:"-"`
 }
@@ -161,7 +307,7 @@ func (p *Policy) Validate() error {
 			return fmt.Errorf("empty env binding for %q", k)
 		}
 	}
-	if len(p.Routes) == 0 && len(p.MCPStdio) == 0 && p.SSH == nil && p.GitHub == nil && p.AWS == nil {
+	if len(p.Routes) == 0 && len(p.MCPStdio) == 0 && p.SSH == nil && p.GitHub == nil && p.AWS == nil && p.Egress == nil {
 		return errors.New("policy must declare at least one route or capability grant")
 	}
 
@@ -263,6 +409,12 @@ func (p *Policy) Validate() error {
 			if err := json.Unmarshal(p.AWS.SessionPolicy, &check); err != nil {
 				return fmt.Errorf("aws session_policy must be valid JSON object: %w", err)
 			}
+		}
+	}
+
+	if p.Egress != nil {
+		if err := p.Egress.validate(); err != nil {
+			return err
 		}
 	}
 

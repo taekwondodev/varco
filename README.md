@@ -16,6 +16,7 @@ Running coding agents or isolated sandboxes should not require copying long-live
 - **Scoped SSH Agent:** per-session `0600` Unix socket (`SSH_AUTH_SOCK`) verifying remote host keys via OpenSSH `session-bind@openssh.com`.
 - **GitHub App tokens:** RS256 JWT minting 1h repo- and permission-scoped installation tokens + native `varco git-credential` helper.
 - **AWS STS:** stdlib SigV4 `sts:AssumeRole` serving `AWS_CONTAINER_CREDENTIALS_FULL_URI` with inline session policies and `SourceIdentity`.
+- **Forward egress proxy:** `CONNECT` and plain `http://` forwarding to a per-policy host/port allowlist for sandboxes without their own network, with end-to-end TLS, no injection, and private-address blocking.
 - **Always-on Mac + Tailscale ready:** optional Tailscale `WhoIs` peer allowlist on non-loopback listeners and `varco -d` detached sessions.
 
 ## Requirements
@@ -62,6 +63,16 @@ printf '%s' "$MY_TOKEN" | ./varco add linear-token --stdin
 ./varco log
 ```
 
+## Forward egress proxy
+
+Add an `egress` block to a policy (`allow_ports` defaults to `[443]`; `*.example.com` matches exactly one extra label):
+
+```json
+"egress": {"allow_hosts": ["github.com", "*.githubusercontent.com"], "allow_ports": [443]}
+```
+
+Point clients at the data plane with the session token as proxy credentials, for example through a policy `env` template: `"HTTPS_PROXY": "http://varco:$VARCO_TOKEN@127.0.0.1:7420"`. `varco` never sets proxy variables on its own. Denials return a JSON `error` reason: `407 proxy_auth_required` or a session reason, `429 rate_limit_exceeded`, `400 invalid_proxy_request`, `403 egress_not_allowed | host_not_allowed | port_not_allowed | ip_literal_not_allowed | blocked_address | tailscale_peer_denied`, and `502 dns_resolution_failed | upstream_dial_failed | upstream_request_failed`.
+
 ## OpenAI Sign in with ChatGPT (experimental)
 
 `varco add openai` is experimental. `varco` is an independent project and is not affiliated with, sponsored, or endorsed by OpenAI. The feature uses OpenAI's documented Sign in with ChatGPT flow and is subject to the [Sign in with ChatGPT Terms](https://openai.com/policies/sign-in-with-chatgpt-terms/), the [Terms of Use](https://openai.com/policies/row-terms-of-use/), and the [Usage Policies](https://openai.com/policies/usage-policies/). Those terms limit plan usage to the connected application, and OpenAI has not confirmed that brokering requests for other local tools is permitted. Use it at your own risk, only with your own account on machines you control; requests count against your ChatGPT plan limits and OpenAI may suspend access. A Platform API key avoids these restrictions: store it under another name (`printf '%s' "$OPENAI_API_KEY" | varco add openai-key --stdin`, since `varco add openai` always starts the OAuth flow) and set that name as the `secret` of the `llm/openai` route. Tracked in [#2](https://github.com/taekwondodev/varco/issues/2).
@@ -71,7 +82,7 @@ printf '%s' "$MY_TOKEN" | ./varco add linear-token --stdin
 - [Architecture](docs/ARCHITECTURE.md): ownership boundaries, crypto design, dual-plane layout
 - [Threat model](docs/THREAT_MODEL.md): trust boundary, invariants, and accepted limits
 - [Security policy](SECURITY.md): how to report a vulnerability
-- [Specification](docs/SPEC.md): implemented slices and scope
+- [Decisions](docs/adr/): architecture decision records (indexed in [Architecture](docs/ARCHITECTURE.md#decisions))
 - [AGENTS.md](AGENTS.md): contributor agent instructions
 
 ## License

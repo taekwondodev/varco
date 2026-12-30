@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -489,6 +490,84 @@ func TestDaemonShutdownForceClosesConnectionsAtDeadline(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("in-flight data-plane connection survived Shutdown deadline")
+	}
+}
+
+func TestDaemonShutdownRevokesSessionsBeforeDrainingRequests(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		started <- struct{}{}
+		<-release
+	}))
+	defer upstream.Close()
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+
+	dir, err := os.MkdirTemp("/tmp", "vrc-")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	configDir := filepath.Join(dir, "config")
+	if err := os.MkdirAll(filepath.Join(configDir, "policies"), 0o700); err != nil {
+		t.Fatalf("mkdir policies: %v", err)
+	}
+	polJSON := fmt.Sprintf(`{"name":"default","routes":{"http/slow":{"target":"%s","secret":"k"}}}`, upstream.URL)
+	if err := os.WriteFile(filepath.Join(configDir, "policies", "default.json"), []byte(polJSON), 0o600); err != nil {
+		t.Fatalf("write policy: %v", err)
+	}
+	d, err := Start(Config{
+		StateDir:    filepath.Join(dir, "state"),
+		ConfigDir:   configDir,
+		DataAddr:    "127.0.0.1:0",
+		KeyProvider: keychain.NewMemoryProvider(nil),
+	})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	admin := NewClient(d.AdminSocket())
+	ctx := context.Background()
+	if err := admin.SetSecret(ctx, "k", "v"); err != nil {
+		t.Fatalf("SetSecret: %v", err)
+	}
+	created, err := admin.CreateSession(ctx, "default", "", "slow")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	cleaned := make(chan struct{})
+	d.sessions.AttachCleanup(created.Info.ID, "", func() { close(cleaned) })
+
+	httpClient := newTestClient(t)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, d.DataURL()+"/http/slow/wait", nil)
+		req.Header.Set("Authorization", "Bearer "+created.Token)
+		if resp, err := httpClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("in-flight request never reached upstream")
+	}
+
+	shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	go func() { _ = d.Shutdown(shutCtx) }()
+
+	// Session cleanups (which close egress tunnels and forwards) must not wait
+	// for in-flight data-plane requests to drain.
+	select {
+	case <-cleaned:
+	case <-time.After(time.Second):
+		t.Fatal("session cleanup did not run within 1s of Shutdown while a request was in flight")
+	}
+	releaseOnce()
+	select {
+	case <-d.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not finish shutting down")
 	}
 }
 
