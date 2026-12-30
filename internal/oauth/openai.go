@@ -2,16 +2,20 @@ package oauth
 
 import (
 	"context"
+	"crypto"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,8 +27,11 @@ const (
 	ProviderOpenAI   = "openai"
 	DynamicClientID  = "dynamic_agent_client"
 	AgentNameHint    = "varco"
+	Issuer           = "https://auth.openai.com"
 	AuthorizeURL     = "https://auth.openai.com/api/accounts/authorize"
 	TokenURL         = "https://auth.openai.com/api/accounts/oauth/token"
+	RevokeURL        = "https://auth.openai.com/api/accounts/oauth/revoke"
+	JWKSURL          = "https://auth.openai.com/.well-known/jwks.json"
 	Resource         = "https://api.openai.com/v1"
 	CallbackAddr     = "127.0.0.1:1455"
 	CallbackPath     = "/auth/callback"
@@ -32,13 +39,17 @@ const (
 	DirectTokenScope = "chatgpt.tokens.use.direct"
 	Scope            = "openid profile email offline_access resource.invoke " + DirectTokenScope
 	ExpiryMargin     = 3 * time.Minute
+	idTokenClockSkew = 60 * time.Second
 )
 
 var ErrUnsupportedProvider = errors.New("only openai oauth subscription is supported")
 
 type Endpoints struct {
+	Issuer       string
 	AuthorizeURL string
 	TokenURL     string
+	RevokeURL    string
+	JWKSURL      string
 	Resource     string
 	CallbackAddr string
 	RedirectURI  string
@@ -46,8 +57,11 @@ type Endpoints struct {
 
 func DefaultEndpoints() Endpoints {
 	return Endpoints{
+		Issuer:       Issuer,
 		AuthorizeURL: AuthorizeURL,
 		TokenURL:     TokenURL,
+		RevokeURL:    RevokeURL,
+		JWKSURL:      JWKSURL,
 		Resource:     Resource,
 		CallbackAddr: CallbackAddr,
 		RedirectURI:  RedirectURI,
@@ -55,11 +69,20 @@ func DefaultEndpoints() Endpoints {
 }
 
 func (e Endpoints) withDefaults() Endpoints {
+	if e.Issuer == "" {
+		e.Issuer = Issuer
+	}
 	if e.AuthorizeURL == "" {
 		e.AuthorizeURL = AuthorizeURL
 	}
 	if e.TokenURL == "" {
 		e.TokenURL = TokenURL
+	}
+	if e.RevokeURL == "" {
+		e.RevokeURL = RevokeURL
+	}
+	if e.JWKSURL == "" {
+		e.JWKSURL = JWKSURL
 	}
 	if e.Resource == "" {
 		e.Resource = Resource
@@ -99,13 +122,14 @@ func randomBase64URL(n int) (string, error) {
 
 type AuthFlow struct {
 	Endpoints Endpoints
+	ClientID  string
 	PKCE      PKCE
 	State     string
 	Nonce     string
 	AuthURL   string
 }
 
-func StartOpenAIFlow(hostID string, ep Endpoints) (*AuthFlow, error) {
+func StartOpenAIFlow(hostID, clientID string, ep Endpoints) (*AuthFlow, error) {
 	if strings.TrimSpace(hostID) == "" {
 		return nil, errors.New("host_id UUID is required for OpenAI OAuth")
 	}
@@ -128,9 +152,16 @@ func StartOpenAIFlow(hostID string, ep Endpoints) (*AuthFlow, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse authorize url: %w", err)
 	}
+	effectiveClientID := strings.TrimSpace(clientID)
+	if effectiveClientID == "" {
+		effectiveClientID = DynamicClientID
+	}
+
 	q := url.Values{}
-	q.Set("client_id", DynamicClientID)
-	q.Set("agent_name_hint", AgentNameHint)
+	q.Set("client_id", effectiveClientID)
+	if effectiveClientID == DynamicClientID {
+		q.Set("agent_name_hint", AgentNameHint)
+	}
 	q.Set("ext_agent_host_id", "urn:uuid:"+strings.ToLower(strings.TrimSpace(hostID)))
 	q.Set("response_type", "code")
 	q.Set("redirect_uri", ep.RedirectURI)
@@ -144,6 +175,7 @@ func StartOpenAIFlow(hostID string, ep Endpoints) (*AuthFlow, error) {
 
 	return &AuthFlow{
 		Endpoints: ep,
+		ClientID:  effectiveClientID,
 		PKCE:      pkce,
 		State:     state,
 		Nonce:     nonce,
@@ -156,7 +188,7 @@ type CallbackResult struct {
 	ClientID string
 }
 
-func ParseCallbackURL(rawURL, expectedRedirectURI, expectedState string) (CallbackResult, error) {
+func ParseCallbackURL(rawURL, expectedRedirectURI, expectedState, expectedClientID string) (CallbackResult, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return CallbackResult{}, fmt.Errorf("invalid callback URL: %w", err)
@@ -181,7 +213,11 @@ func ParseCallbackURL(rawURL, expectedRedirectURI, expectedState string) (Callba
 	}
 	clientID := strings.TrimSpace(u.Query().Get("client_id"))
 	if clientID == "" {
-		return CallbackResult{}, errors.New("callback URL missing issued client_id")
+		if trimmed := strings.TrimSpace(expectedClientID); trimmed != "" && trimmed != DynamicClientID {
+			clientID = trimmed
+		} else {
+			return CallbackResult{}, errors.New("callback URL missing issued client_id")
+		}
 	}
 	return CallbackResult{Code: code, ClientID: clientID}, nil
 }
@@ -200,7 +236,7 @@ func ListenCallback(ctx context.Context, flow *AuthFlow) (<-chan CallbackResult,
 	mux := http.NewServeMux()
 	mux.HandleFunc(CallbackPath, func(w http.ResponseWriter, r *http.Request) {
 		full := flow.Endpoints.RedirectURI + "?" + r.URL.RawQuery
-		cb, parseErr := ParseCallbackURL(full, flow.Endpoints.RedirectURI, flow.State)
+		cb, parseErr := ParseCallbackURL(full, flow.Endpoints.RedirectURI, flow.State, flow.ClientID)
 		if parseErr != nil {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusBadRequest)
@@ -241,22 +277,249 @@ func ExchangeCode(ctx context.Context, httpClient *http.Client, flow *AuthFlow, 
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
+	ep := flow.Endpoints.withDefaults()
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
 	form.Set("client_id", cb.ClientID)
 	form.Set("code", cb.Code)
 	form.Set("code_verifier", flow.PKCE.Verifier)
-	form.Set("redirect_uri", flow.Endpoints.RedirectURI)
-	form.Set("resource", flow.Endpoints.Resource)
+	form.Set("redirect_uri", ep.RedirectURI)
+	form.Set("resource", ep.Resource)
 
-	tok, err := postToken(ctx, httpClient, flow.Endpoints.TokenURL, form)
+	tok, err := postToken(ctx, httpClient, ep.TokenURL, form)
 	if err != nil {
 		return vault.OAuthCredential{}, err
 	}
-	if strings.TrimSpace(tok.IDToken) == "" {
-		return vault.OAuthCredential{}, errors.New("openai oauth response missing id_token")
+	now := time.Now().UTC()
+	if err := verifyIDToken(ctx, httpClient, ep.JWKSURL, ep.Issuer, cb.ClientID, flow.Nonce, tok.IDToken, now); err != nil {
+		return vault.OAuthCredential{}, fmt.Errorf("verify openai id_token: %w", err)
 	}
-	return buildCredential(tok, cb.ClientID, flow.Endpoints.TokenURL, flow.Endpoints.Resource, time.Now().UTC())
+	return buildCredential(tok, cb.ClientID, ep.TokenURL, ep.RevokeURL, ep.Resource, now)
+}
+
+func RevokeToken(ctx context.Context, httpClient *http.Client, revokeURL, clientID string, refreshToken vault.Secret) error {
+	if strings.TrimSpace(clientID) == "" || refreshToken.Empty() {
+		return errors.New("client_id and refresh_token are required for revocation")
+	}
+	if strings.TrimSpace(revokeURL) == "" {
+		revokeURL = RevokeURL
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 10 * time.Second}
+	}
+	form := url.Values{}
+	form.Set("token", refreshToken.Expose())
+	form.Set("token_type_hint", "refresh_token")
+	form.Set("client_id", clientID)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, revokeURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("oauth revoke request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("oauth revoke endpoint returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+type jwksDocument struct {
+	Keys []jwkKey `json:"keys"`
+}
+
+type jwkKey struct {
+	Kty string `json:"kty"`
+	Kid string `json:"kid"`
+	Use string `json:"use"`
+	Alg string `json:"alg"`
+	N   string `json:"n"`
+	E   string `json:"e"`
+}
+
+type idTokenHeader struct {
+	Alg string `json:"alg"`
+	Kid string `json:"kid"`
+}
+
+type idTokenClaims struct {
+	Iss   string          `json:"iss"`
+	Aud   json.RawMessage `json:"aud"`
+	Exp   int64           `json:"exp"`
+	Nbf   int64           `json:"nbf"`
+	Nonce string          `json:"nonce"`
+}
+
+func verifyIDToken(ctx context.Context, httpClient *http.Client, jwksURL, expectedIssuer, expectedAudience, expectedNonce, rawToken string, now time.Time) error {
+	rawToken = strings.TrimSpace(rawToken)
+	if rawToken == "" {
+		return errors.New("missing id_token")
+	}
+	parts := strings.Split(rawToken, ".")
+	if len(parts) != 3 {
+		return errors.New("malformed jwt")
+	}
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return fmt.Errorf("decode header: %w", err)
+	}
+	var hdr idTokenHeader
+	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
+		return fmt.Errorf("parse header: %w", err)
+	}
+	if hdr.Alg != "RS256" {
+		return fmt.Errorf("unsupported alg %q", hdr.Alg)
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return fmt.Errorf("decode signature: %w", err)
+	}
+	keys, err := fetchJWKS(ctx, httpClient, jwksURL, hdr.Kid)
+	if err != nil {
+		return err
+	}
+	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	verified := false
+	for _, pub := range keys {
+		if rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sigBytes) == nil {
+			verified = true
+			break
+		}
+	}
+	if !verified {
+		return errors.New("invalid signature")
+	}
+
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return fmt.Errorf("decode payload: %w", err)
+	}
+	var claims idTokenClaims
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return fmt.Errorf("parse claims: %w", err)
+	}
+	if claims.Iss != expectedIssuer {
+		return fmt.Errorf("issuer mismatch: got %q, want %q", claims.Iss, expectedIssuer)
+	}
+	auds, err := parseAudience(claims.Aud)
+	if err != nil {
+		return fmt.Errorf("invalid audience: %w", err)
+	}
+	if !slices.Contains(auds, expectedAudience) {
+		return fmt.Errorf("audience mismatch: %q not in %v", expectedAudience, auds)
+	}
+	if claims.Exp <= 0 {
+		return errors.New("missing exp claim")
+	}
+	if !now.Before(time.Unix(claims.Exp, 0).Add(idTokenClockSkew)) {
+		return errors.New("token expired")
+	}
+	if claims.Nbf > 0 && now.Add(idTokenClockSkew).Before(time.Unix(claims.Nbf, 0)) {
+		return errors.New("token not yet valid")
+	}
+	if claims.Nonce == "" || claims.Nonce != expectedNonce {
+		return errors.New("nonce mismatch")
+	}
+	return nil
+}
+
+func fetchJWKS(ctx context.Context, httpClient *http.Client, jwksURL, kid string) ([]*rsa.PublicKey, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch jwks: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("jwks endpoint returned HTTP %d", resp.StatusCode)
+	}
+	var doc jwksDocument
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, fmt.Errorf("decode jwks: %w", err)
+	}
+	var keys []*rsa.PublicKey
+	for _, k := range doc.Keys {
+		if k.Kty != "RSA" {
+			continue
+		}
+		if k.Use != "" && k.Use != "sig" {
+			continue
+		}
+		if k.Alg != "" && k.Alg != "RS256" {
+			continue
+		}
+		if kid != "" && k.Kid != kid {
+			continue
+		}
+		pub, err := parseRSAPublicKey(k.N, k.E)
+		if err != nil {
+			continue
+		}
+		keys = append(keys, pub)
+	}
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("no matching RSA key in jwks (kid=%q)", kid)
+	}
+	return keys, nil
+}
+
+func parseRSAPublicKey(nB64, eB64 string) (*rsa.PublicKey, error) {
+	nBytes, err := base64.RawURLEncoding.DecodeString(nB64)
+	if err != nil || len(nBytes) == 0 {
+		return nil, errors.New("invalid jwk modulus")
+	}
+	eBytes, err := base64.RawURLEncoding.DecodeString(eB64)
+	if err != nil || len(eBytes) == 0 || len(eBytes) > 8 {
+		return nil, errors.New("invalid jwk exponent")
+	}
+	eBig := new(big.Int).SetBytes(eBytes)
+	if !eBig.IsInt64() {
+		return nil, errors.New("exponent overflow")
+	}
+	e := int(eBig.Int64())
+	if e <= 1 {
+		return nil, errors.New("invalid rsa exponent")
+	}
+	n := new(big.Int).SetBytes(nBytes)
+	if n.Sign() <= 0 {
+		return nil, errors.New("invalid rsa modulus")
+	}
+	return &rsa.PublicKey{N: n, E: e}, nil
+}
+
+func parseAudience(raw json.RawMessage) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("missing aud claim")
+	}
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		if single == "" {
+			return nil, errors.New("empty aud claim")
+		}
+		return []string{single}, nil
+	}
+	var multi []string
+	if err := json.Unmarshal(raw, &multi); err == nil {
+		if len(multi) == 0 {
+			return nil, errors.New("empty aud array")
+		}
+		return multi, nil
+	}
+	return nil, errors.New("aud must be string or string array")
 }
 
 func postToken(ctx context.Context, client *http.Client, tokenURL string, form url.Values) (tokenResponse, error) {
@@ -288,7 +551,7 @@ func postToken(ctx context.Context, client *http.Client, tokenURL string, form u
 	return parsed, nil
 }
 
-func buildCredential(tok tokenResponse, clientID, tokenURL, resource string, now time.Time) (vault.OAuthCredential, error) {
+func buildCredential(tok tokenResponse, clientID, tokenURL, revokeURL, resource string, now time.Time) (vault.OAuthCredential, error) {
 	if strings.TrimSpace(tok.AccessToken) == "" || strings.TrimSpace(tok.RefreshToken) == "" {
 		return vault.OAuthCredential{}, errors.New("oauth token response missing access_token or refresh_token")
 	}
@@ -311,6 +574,7 @@ func buildCredential(tok tokenResponse, clientID, tokenURL, resource string, now
 		Provider:  ProviderOpenAI,
 		ClientID:  clientID,
 		TokenURL:  tokenURL,
+		RevokeURL: revokeURL,
 		Resource:  resource,
 		Access:    vault.NewSecret(tok.AccessToken),
 		Refresh:   vault.NewSecret(tok.RefreshToken),
@@ -427,7 +691,7 @@ func (r *Refresher) doRefresh(ctx context.Context, name string, cred vault.OAuth
 	if err != nil {
 		return vault.Secret{}, err
 	}
-	updated, err := buildCredential(tok, cred.ClientID, tokenURL, resource, r.now())
+	updated, err := buildCredential(tok, cred.ClientID, tokenURL, cred.RevokeURL, resource, r.now())
 	if err != nil {
 		return vault.Secret{}, err
 	}

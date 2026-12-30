@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -339,7 +340,7 @@ func TestDaemonAllSlicesEndToEnd(t *testing.T) {
 		t.Fatalf("expected Check OK, got %+v err=%v", rep, err)
 	}
 	// Deleting a required secret makes Check fail with an actionable issue.
-	_ = admin.DeleteSecret(ctx, "my-aws")
+	_, _ = admin.DeleteSecret(ctx, "my-aws")
 	rep, err = admin.Check(ctx)
 	if err != nil || rep.OK || len(rep.Issues) == 0 {
 		t.Fatalf("expected Check failure after deleting my-aws, got %+v err=%v", rep, err)
@@ -568,6 +569,103 @@ func TestDaemonShutdownRevokesSessionsBeforeDrainingRequests(t *testing.T) {
 	case <-d.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("daemon did not finish shutting down")
+	}
+}
+
+func TestDaemonOAuthRevocationAndClientIDRetention(t *testing.T) {
+	var revokeStatus atomic.Int32
+	revokeStatus.Store(http.StatusOK)
+	var revokeCalls atomic.Int32
+	var lastToken, lastClientID atomic.Value
+
+	revokeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		revokeCalls.Add(1)
+		_ = r.ParseForm()
+		lastToken.Store(r.Form.Get("token"))
+		lastClientID.Store(r.Form.Get("client_id"))
+		w.WriteHeader(int(revokeStatus.Load()))
+	}))
+	defer revokeSrv.Close()
+
+	dir, err := os.MkdirTemp("/tmp", "vrc-rev-")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	d, err := Start(Config{
+		StateDir:    filepath.Join(dir, "state"),
+		ConfigDir:   filepath.Join(dir, "config"),
+		DataAddr:    "127.0.0.1:0",
+		KeyProvider: keychain.NewMemoryProvider(nil),
+		HTTPClient:  revokeSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = d.Shutdown(ctx)
+	}()
+
+	ctx := context.Background()
+	admin := NewClient(d.AdminSocket())
+
+	cred := vault.OAuthCredential{
+		Provider:  oauth.ProviderOpenAI,
+		ClientID:  "issued-client-777",
+		TokenURL:  revokeSrv.URL + "/token",
+		RevokeURL: revokeSrv.URL + "/revoke",
+		Resource:  oauth.Resource,
+		Access:    vault.NewSecret("access-1"),
+		Refresh:   vault.NewSecret("refresh-1"),
+		ExpiresAt: time.Now().Add(time.Hour),
+		Scopes:    []string{oauth.DirectTokenScope},
+	}
+	if err := admin.SetOAuth(ctx, "openai", cred); err != nil {
+		t.Fatalf("SetOAuth: %v", err)
+	}
+
+	// Deleting revokes the refresh token remotely and deletes locally.
+	warn, err := admin.DeleteSecret(ctx, "openai")
+	if err != nil {
+		t.Fatalf("DeleteSecret: %v", err)
+	}
+	if warn != "" {
+		t.Fatalf("unexpected warning: %q", warn)
+	}
+	if got := revokeCalls.Load(); got != 1 {
+		t.Fatalf("revoke calls = %d, want 1", got)
+	}
+	if lastToken.Load() != "refresh-1" || lastClientID.Load() != "issued-client-777" {
+		t.Fatalf("unexpected revoke payload: token=%v client_id=%v", lastToken.Load(), lastClientID.Load())
+	}
+
+	// Issued client_id is retained in Status so the next sign-in reuses it.
+	st, err := admin.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if got := st.OAuthClients["openai"]; got != "issued-client-777" {
+		t.Fatalf("Status.OAuthClients[openai] = %q, want issued-client-777", got)
+	}
+
+	// If remote revocation fails, local deletion still succeeds with a warning.
+	revokeStatus.Store(http.StatusInternalServerError)
+	if err := admin.SetOAuth(ctx, "openai", cred); err != nil {
+		t.Fatalf("SetOAuth 2: %v", err)
+	}
+	warn, err = admin.DeleteSecret(ctx, "openai")
+	if err != nil {
+		t.Fatalf("DeleteSecret on revoke failure: %v", err)
+	}
+	if warn == "" {
+		t.Fatal("expected warning when remote revocation fails")
+	}
+	items, err := admin.ListSecrets(ctx)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("expected secret deleted locally despite revoke error, got items=%+v err=%v", items, err)
 	}
 }
 

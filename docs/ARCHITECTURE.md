@@ -1,6 +1,6 @@
 # Architecture
 
-`varco` is a dual-plane local credential broker written in Go with one direct external dependency (`golang.org/x/crypto` for SSH Agent protocol support).
+`varco` is a dual-plane credential broker, secret-injecting proxy, and allowlisted egress proxy for macOS, written in Go with one direct external dependency (`golang.org/x/crypto` for SSH Agent protocol support).
 
 ## Ownership map
 
@@ -11,7 +11,7 @@
 | `internal/policy` | Strict declarative policy loading, validation, and per-directory default bindings (`varco use`) |
 | `internal/session` | Ephemeral and detached session capabilities (SHA-256 hashed tokens, TTL, RPM limits, revocation cleanup hooks) |
 | `internal/audit` | Append-only JSONL audit trail with strict metadata-only schema |
-| `internal/oauth` | Single-owner OpenAI Sign in with ChatGPT OAuth (PKCE + manual paste + `singleflight` refresh) |
+| `internal/oauth` | Single-owner OpenAI Sign in with ChatGPT OAuth (PKCE, JWKS `id_token` verification, issued `client_id` reuse, `singleflight` refresh, revocation on delete) |
 | `internal/mcpbridge` | Trusted-host `stdio` to Streamable HTTP MCP worker bridge with host-only secret injection and idle reaping |
 | `internal/sshagent` | Per-session `0600` Unix-socket SSH Agent verifying remote host keys via `session-bind@openssh.com` |
 | `internal/github` | Stdlib RS256 GitHub App JWT and cached repo/permission-scoped installation token minter |

@@ -58,14 +58,15 @@ func DefaultPaths() (stateDir, configDir string, err error) {
 }
 
 type Status struct {
-	PID            int      `json:"pid"`
-	DataURL        string   `json:"data_url"`
-	AdminSocket    string   `json:"admin_socket"`
-	HostID         string   `json:"host_id"`
-	ActiveSessions int      `json:"active_sessions"`
-	SecretsCount   int      `json:"secrets_count"`
-	Policies       []string `json:"policies"`
-	TailscaleAllow []string `json:"tailscale_allow,omitempty"`
+	PID            int               `json:"pid"`
+	DataURL        string            `json:"data_url"`
+	AdminSocket    string            `json:"admin_socket"`
+	HostID         string            `json:"host_id"`
+	ActiveSessions int               `json:"active_sessions"`
+	SecretsCount   int               `json:"secrets_count"`
+	Policies       []string          `json:"policies"`
+	TailscaleAllow []string          `json:"tailscale_allow,omitempty"`
+	OAuthClients   map[string]string `json:"oauth_clients,omitempty"`
 }
 
 type CheckIssue struct {
@@ -297,6 +298,7 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		SecretsCount:   len(d.vault.List()),
 		Policies:       polNames,
 		TailscaleAllow: d.cfg.TailscaleAllow,
+		OAuthClients:   d.vault.OAuthClients(),
 	})
 }
 
@@ -327,6 +329,7 @@ type setOAuthRequest struct {
 	Provider  string    `json:"provider"`
 	ClientID  string    `json:"client_id"`
 	TokenURL  string    `json:"token_url,omitempty"`
+	RevokeURL string    `json:"revoke_url,omitempty"`
 	Resource  string    `json:"resource,omitempty"`
 	Access    string    `json:"access"`
 	Refresh   string    `json:"refresh"`
@@ -344,6 +347,7 @@ func (d *Daemon) handleOAuthSet(w http.ResponseWriter, r *http.Request) {
 		Provider:  req.Provider,
 		ClientID:  req.ClientID,
 		TokenURL:  req.TokenURL,
+		RevokeURL: req.RevokeURL,
 		Resource:  req.Resource,
 		Access:    vault.NewSecret(req.Access),
 		Refresh:   vault.NewSecret(req.Refresh),
@@ -448,6 +452,14 @@ func (d *Daemon) handleAWSRoleSet(w http.ResponseWriter, r *http.Request) {
 
 func (d *Daemon) handleSecretDelete(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+	var warning string
+	if cred, err := d.vault.GetOAuth(name); err == nil && cred.Provider == oauth.ProviderOpenAI {
+		revokeCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		if err := oauth.RevokeToken(revokeCtx, d.cfg.HTTPClient, cred.RevokeURL, cred.ClientID, cred.Refresh); err != nil {
+			warning = fmt.Sprintf("deleted locally, but remote OpenAI token revocation failed: %v", err)
+		}
+	}
 	if err := d.vault.Delete(name); err != nil {
 		if errors.Is(err, vault.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, err.Error())
@@ -456,7 +468,11 @@ func (d *Daemon) handleSecretDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "name": name})
+	resp := map[string]string{"status": "deleted", "name": name}
+	if warning != "" {
+		resp["warning"] = warning
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (d *Daemon) handleSessionsList(w http.ResponseWriter, _ *http.Request) {

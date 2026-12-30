@@ -85,6 +85,7 @@ type OAuthCredential struct {
 	Provider  string
 	ClientID  string
 	TokenURL  string
+	RevokeURL string
 	Resource  string
 	Access    Secret
 	Refresh   Secret
@@ -117,6 +118,7 @@ type storedOAuth struct {
 	Provider  string    `json:"provider"`
 	ClientID  string    `json:"client_id"`
 	TokenURL  string    `json:"token_url,omitempty"`
+	RevokeURL string    `json:"revoke_url,omitempty"`
 	Resource  string    `json:"resource,omitempty"`
 	Access    string    `json:"access"`
 	Refresh   string    `json:"refresh"`
@@ -154,9 +156,10 @@ type storedEntry struct {
 }
 
 type payload struct {
-	Version int                    `json:"version"`
-	HostID  string                 `json:"host_id"`
-	Entries map[string]storedEntry `json:"entries"`
+	Version      int                    `json:"version"`
+	HostID       string                 `json:"host_id"`
+	Entries      map[string]storedEntry `json:"entries"`
+	OAuthClients map[string]string      `json:"oauth_clients,omitempty"`
 }
 
 type envelope struct {
@@ -167,11 +170,12 @@ type envelope struct {
 }
 
 type Store struct {
-	mu      sync.RWMutex
-	path    string
-	kek     []byte
-	hostID  string
-	entries map[string]storedEntry
+	mu           sync.RWMutex
+	path         string
+	kek          []byte
+	hostID       string
+	entries      map[string]storedEntry
+	oauthClients map[string]string
 }
 
 func Open(path string, provider keychain.KeyProvider) (*Store, error) {
@@ -192,9 +196,10 @@ func Open(path string, provider keychain.KeyProvider) (*Store, error) {
 	}
 
 	s := &Store{
-		path:    path,
-		kek:     kek,
-		entries: make(map[string]storedEntry),
+		path:         path,
+		kek:          kek,
+		entries:      make(map[string]storedEntry),
+		oauthClients: make(map[string]string),
 	}
 
 	if err := s.load(); err != nil {
@@ -210,12 +215,26 @@ func (s *Store) Close() {
 	clear(s.kek)
 	s.kek = nil
 	s.entries = nil
+	s.oauthClients = nil
 }
 
 func (s *Store) HostID() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.hostID
+}
+
+func (s *Store) OAuthClients() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.oauthClients) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(s.oauthClients))
+	for k, v := range s.oauthClients {
+		out[k] = v
+	}
+	return out
 }
 
 func (s *Store) SetStatic(name string, value Secret) error {
@@ -273,6 +292,7 @@ func (s *Store) SetOAuth(name string, cred OAuthCredential) error {
 			Provider:  cred.Provider,
 			ClientID:  cred.ClientID,
 			TokenURL:  cred.TokenURL,
+			RevokeURL: cred.RevokeURL,
 			Resource:  cred.Resource,
 			Access:    cred.Access.Expose(),
 			Refresh:   cred.Refresh.Expose(),
@@ -282,6 +302,7 @@ func (s *Store) SetOAuth(name string, cred OAuthCredential) error {
 		CreatedAt: created,
 		UpdatedAt: now,
 	}
+	s.oauthClients[name] = cred.ClientID
 	return s.saveLocked()
 }
 
@@ -302,6 +323,7 @@ func (s *Store) GetOAuth(name string) (OAuthCredential, error) {
 		Provider:  entry.OAuth.Provider,
 		ClientID:  entry.OAuth.ClientID,
 		TokenURL:  entry.OAuth.TokenURL,
+		RevokeURL: entry.OAuth.RevokeURL,
 		Resource:  entry.OAuth.Resource,
 		Access:    NewSecret(entry.OAuth.Access),
 		Refresh:   NewSecret(entry.OAuth.Refresh),
@@ -577,8 +599,19 @@ func (s *Store) load() error {
 	if p.Entries == nil {
 		p.Entries = make(map[string]storedEntry)
 	}
+	if p.OAuthClients == nil {
+		p.OAuthClients = make(map[string]string)
+	}
+	for name, entry := range p.Entries {
+		if entry.Kind == KindOAuth && entry.OAuth != nil && entry.OAuth.ClientID != "" {
+			if _, ok := p.OAuthClients[name]; !ok {
+				p.OAuthClients[name] = entry.OAuth.ClientID
+			}
+		}
+	}
 	s.hostID = p.HostID
 	s.entries = p.Entries
+	s.oauthClients = p.OAuthClients
 	return nil
 }
 
@@ -589,9 +622,10 @@ func (s *Store) saveLocked() error {
 	}
 
 	p := payload{
-		Version: vaultVersion,
-		HostID:  s.hostID,
-		Entries: s.entries,
+		Version:      vaultVersion,
+		HostID:       s.hostID,
+		Entries:      s.entries,
+		OAuthClients: s.oauthClients,
 	}
 	plaintext, err := json.Marshal(p)
 	if err != nil {

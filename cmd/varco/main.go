@@ -71,7 +71,7 @@ func run(args []string) int {
 }
 
 func printUsage() {
-	fmt.Print(`varco - local credential broker for developer and agent sessions
+	fmt.Print(`varco - credential broker, secret-injecting proxy, and allowlisted egress proxy for macOS
 
 Usage:
   varco <cmd> [args...]                  Run command with default or directory policy
@@ -91,7 +91,7 @@ Daemon & sessions:
 
 Secrets & policies:
   varco init                             Create a starter default policy file
-  varco add openai [--name openai]       Sign in with ChatGPT (OpenAI OAuth)
+  varco add openai [--name openai] [--new-client]  Sign in with ChatGPT (OpenAI OAuth)
   varco add <name> [--stdin]             Store a static secret
   varco add <name> --ssh <keyfile>       Store an SSH private key
   varco add <name> --github-app --app-id ID --installation-id ID --pem FILE
@@ -337,7 +337,7 @@ func cmdInit() int {
       "auth_header": "Authorization",
       "auth_prefix": "Bearer ",
       "methods": ["GET", "POST"],
-      "path_prefixes": ["/"]
+      "path_prefixes": ["/responses", "/models"]
     }
   }
 }
@@ -506,6 +506,7 @@ func cmdAddOpenAI(args []string) int {
 	fs := flag.NewFlagSet("add openai", flag.ContinueOnError)
 	name := fs.String("name", "openai", "vault credential name")
 	manual := fs.Bool("manual", false, "skip local callback server and paste redirect URL manually")
+	newClient := fs.Bool("new-client", false, "ignore saved client_id and register a new dynamic client")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -524,7 +525,11 @@ func cmdAddOpenAI(args []string) int {
 		return 1
 	}
 
-	flow, err := oauth.StartOpenAIFlow(st.HostID, oauth.DefaultEndpoints())
+	existingClientID := ""
+	if !*newClient && st.OAuthClients != nil {
+		existingClientID = st.OAuthClients[*name]
+	}
+	flow, err := oauth.StartOpenAIFlow(st.HostID, existingClientID, oauth.DefaultEndpoints())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -540,7 +545,7 @@ func cmdAddOpenAI(args []string) int {
 			fmt.Fprintf(os.Stderr, "error reading callback URL: %v\n", err)
 			return 1
 		}
-		cb, err = oauth.ParseCallbackURL(line, flow.Endpoints.RedirectURI, flow.State)
+		cb, err = oauth.ParseCallbackURL(line, flow.Endpoints.RedirectURI, flow.State, flow.ClientID)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
@@ -613,9 +618,13 @@ func cmdRm(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	if err := c.DeleteSecret(context.Background(), args[0]); err != nil {
+	warning, err := c.DeleteSecret(context.Background(), args[0])
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
+	}
+	if warning != "" {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", warning)
 	}
 	fmt.Printf("deleted secret %q\n", args[0])
 	return 0

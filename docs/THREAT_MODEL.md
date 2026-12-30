@@ -1,6 +1,6 @@
 # Threat model
 
-`varco` is a single-user local credential broker for macOS, designed to run locally today and on a dedicated always-on home Mac over Tailscale in the future.
+`varco` is a credential broker, secret-injecting proxy, and allowlisted egress proxy for macOS, designed to run on a developer Mac or a dedicated always-on Mac over Tailscale.
 
 ## Trust boundary
 
@@ -14,7 +14,7 @@
 3. **Hashed session storage:** Session tokens are 256-bit random values prefixed with `vrc_`. The daemon retains only their SHA-256 digest and verifies lookups in constant time.
 4. **Control plane isolation:** Vault mutations, session creation/revocation, and audit reads are served exclusively over the local `0600` Unix socket, never on the TCP data plane.
 5. **Host-bound secret injection:** Outbound requests are forwarded only to policy-declared upstream origins, allowed path prefixes (after lexical normalization and traversal rejection), and allowed HTTP methods. Redirects are never auto-followed by the proxy so injected headers cannot leak to a third-party host.
-6. **Provider OAuth policy:** Only OpenAI Sign in with ChatGPT (`openai` provider) is in scope for consumer subscription OAuth (Slice 2), using single-owner `singleflight` refresh and transparent pass-through. Anthropic and Google consumer OAuth are explicitly out of scope.
+6. **Provider OAuth policy:** Only OpenAI Sign in with ChatGPT (`openai` provider) is in scope for consumer subscription OAuth, using single-owner `singleflight` refresh and transparent pass-through. Anthropic and Google consumer OAuth are explicitly out of scope.
 7. **No injection on egress:** The forward egress proxy (`CONNECT` and absolute-form `http://`) only relays bytes to policy-allowlisted hosts and ports. It never injects a credential, never intercepts TLS, strips `Proxy-Authorization`, `X-Varco-Token`, and hop-by-hop headers from forwarded requests, and never follows redirects. Credentialed traffic stays on `/llm`, `/mcp`, `/http`, `/github/token`, `/aws/credentials`, and `SSH_AUTH_SOCK`.
 8. **Anti-SSRF egress:** `varco` resolves egress targets on the host, rejects IP-literal targets, and checks every dialed socket address (after unmapping IPv4-mapped IPv6) in `net.Dialer.Control` against a hard-coded blocklist: `0.0.0.0/8`, `127.0.0.0/8`, `::/128`, `::1/128`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fe80::/10`, `100.64.0.0/10`, `fc00::/7`, `::/96` (IPv4-compatible), `64:ff9b:1::/48` (local-use NAT64), and multicast. IPv4 addresses embedded in NAT64 well-known-prefix (`64:ff9b::/96`) and 6to4 (`2002::/16`) addresses are extracted and checked against the same list, so a DNS64-synthesized `64:ff9b::a00:5` is blocked while public IPv4-only hosts stay reachable on IPv6-only networks. There is no policy, flag, or env override, and egress dials ignore `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`.
 

@@ -62,6 +62,7 @@ func (c *Client) SetOAuth(ctx context.Context, name string, cred vault.OAuthCred
 		Provider:  cred.Provider,
 		ClientID:  cred.ClientID,
 		TokenURL:  cred.TokenURL,
+		RevokeURL: cred.RevokeURL,
 		Resource:  cred.Resource,
 		Access:    cred.Access.Expose(),
 		Refresh:   cred.Refresh.Expose(),
@@ -109,8 +110,12 @@ func (c *Client) ListSecrets(ctx context.Context) ([]vault.EntryMeta, error) {
 	return out, err
 }
 
-func (c *Client) DeleteSecret(ctx context.Context, name string) error {
-	return c.do(ctx, http.MethodDelete, "/v1/secrets/"+name, nil, nil)
+func (c *Client) DeleteSecret(ctx context.Context, name string) (string, error) {
+	var out struct {
+		Warning string `json:"warning"`
+	}
+	err := c.do(ctx, http.MethodDelete, "/v1/secrets/"+name, nil, &out)
+	return out.Warning, err
 }
 
 func (c *Client) CreateSession(ctx context.Context, policyName, ttl, label string) (session.Created, error) {
