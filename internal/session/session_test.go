@@ -114,3 +114,38 @@ func TestSessionAutoExpiresViaOneShotTimerWithoutPolling(t *testing.T) {
 		t.Fatalf("expected session removed after timer expiry, got ok=%v reason=%q", ok, reason)
 	}
 }
+
+func TestSessionEgressSetsProxyEnvOnlyWhenPolicyDeclaresEgress(t *testing.T) {
+	mgr := NewManager()
+
+	// Without egress, no proxy env vars are set.
+	plain := testPolicy(t, 0)
+	c1, err := mgr.Create(plain, time.Hour, "plain", "http://127.0.0.1:7420")
+	if err != nil {
+		t.Fatalf("Create plain: %v", err)
+	}
+	for _, k := range []string{"VARCO_PROXY_URL", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"} {
+		if v, ok := c1.Env[k]; ok {
+			t.Fatalf("plain policy unexpectedly set %s=%q", k, v)
+		}
+	}
+
+	// With egress, proxy env vars and NO_PROXY (including non-loopback data host) are set automatically.
+	egressPol, err := policy.Parse([]byte(`{"name":"egress","egress":{"allow_hosts":["github.com"]}}`))
+	if err != nil {
+		t.Fatalf("parse egress policy: %v", err)
+	}
+	c2, err := mgr.Create(egressPol, time.Hour, "egress", "http://100.64.0.5:7420")
+	if err != nil {
+		t.Fatalf("Create egress: %v", err)
+	}
+	wantProxy := "http://varco:" + c2.Token + "@100.64.0.5:7420"
+	for _, k := range []string{"VARCO_PROXY_URL", "HTTP_PROXY", "HTTPS_PROXY"} {
+		if got := c2.Env[k]; got != wantProxy {
+			t.Fatalf("%s = %q, want %q", k, got, wantProxy)
+		}
+	}
+	if got := c2.Env["NO_PROXY"]; got != "localhost,127.0.0.1,::1,100.64.0.5" {
+		t.Fatalf("NO_PROXY = %q, want localhost,127.0.0.1,::1,100.64.0.5", got)
+	}
+}

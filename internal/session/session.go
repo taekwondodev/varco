@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -123,9 +125,16 @@ func (m *Manager) Create(pol *policy.Policy, ttl time.Duration, label string, ba
 	m.byID[id] = s
 	m.byHash[hash] = s
 
-	env := make(map[string]string, len(pol.Env)+6)
+	env := make(map[string]string, len(pol.Env)+10)
 	env["VARCO_URL"] = baseURL
 	env["VARCO_TOKEN"] = token
+	proxyURL, noProxy := buildProxyEnv(baseURL, token)
+	if pol.Egress != nil && proxyURL != "" {
+		env["VARCO_PROXY_URL"] = proxyURL
+		env["HTTP_PROXY"] = proxyURL
+		env["HTTPS_PROXY"] = proxyURL
+		env["NO_PROXY"] = noProxy
+	}
 	if pol.AWS != nil {
 		env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = baseURL + "/aws/credentials"
 		env["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = token
@@ -141,6 +150,10 @@ func (m *Manager) Create(pol *policy.Policy, ttl time.Duration, label string, ba
 		val = replaceAll(val, "${VARCO_TOKEN}", token)
 		val = replaceAll(val, "$VARCO_URL", baseURL)
 		val = replaceAll(val, "${VARCO_URL}", baseURL)
+		if proxyURL != "" {
+			val = replaceAll(val, "$VARCO_PROXY_URL", proxyURL)
+			val = replaceAll(val, "${VARCO_PROXY_URL}", proxyURL)
+		}
 		env[k] = val
 	}
 
@@ -155,6 +168,23 @@ func (m *Manager) Create(pol *policy.Policy, ttl time.Duration, label string, ba
 		Token: token,
 		Env:   env,
 	}, nil
+}
+
+func buildProxyEnv(baseURL, token string) (proxyURL, noProxy string) {
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", ""
+	}
+	u.User = url.UserPassword("varco", token)
+	u.Path = ""
+	u.RawQuery = ""
+	u.Fragment = ""
+
+	noProxyHosts := []string{"localhost", "127.0.0.1", "::1"}
+	if h := strings.ToLower(u.Hostname()); h != "" && h != "localhost" && h != "127.0.0.1" && h != "::1" {
+		noProxyHosts = append(noProxyHosts, h)
+	}
+	return u.String(), strings.Join(noProxyHosts, ",")
 }
 
 func (m *Manager) AttachCleanup(id string, sshSock string, cleanup func()) {
