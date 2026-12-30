@@ -8,7 +8,9 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -80,6 +82,7 @@ func TestDaemonEndToEndControlAndDataPlane(t *testing.T) {
 	}
 
 	client := NewClient(d.AdminSocket())
+	dataClient := newTestClient(t)
 	ctx := context.Background()
 
 	if err := client.SetSecret(ctx, "demo-key", upstreamSecret); err != nil {
@@ -101,7 +104,7 @@ func TestDaemonEndToEndControlAndDataPlane(t *testing.T) {
 	// Call data plane using session token.
 	req, _ := http.NewRequest(http.MethodGet, d.DataURL()+"/http/demo/ping", nil)
 	req.Header.Set("Authorization", "Bearer "+created.Token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := dataClient.Do(req)
 	if err != nil {
 		t.Fatalf("data plane request failed: %v", err)
 	}
@@ -116,7 +119,7 @@ func TestDaemonEndToEndControlAndDataPlane(t *testing.T) {
 	}
 	req, _ = http.NewRequest(http.MethodGet, d.DataURL()+"/http/demo/ping", nil)
 	req.Header.Set("Authorization", "Bearer "+created.Token)
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = dataClient.Do(req)
 	if err != nil {
 		t.Fatalf("post-revoke request failed: %v", err)
 	}
@@ -130,6 +133,10 @@ func TestDaemonEndToEndControlAndDataPlane(t *testing.T) {
 		t.Fatalf("expected >=2 audit events, got %+v err=%v", events, err)
 	}
 
+	// Release pooled client connections: a spare connection the transport dialed
+	// but never used stays in StateNew, which http.Server.Shutdown waits on.
+	dataClient.CloseIdleConnections()
+	client.httpClient.CloseIdleConnections()
 	shutCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if err := d.Shutdown(shutCtx); err != nil {
@@ -231,6 +238,7 @@ func TestDaemonAllSlicesEndToEnd(t *testing.T) {
 
 	ctx := context.Background()
 	admin := NewClient(d.AdminSocket())
+	dataClient := newTestClient(t)
 
 	// Store all 4 new credential kinds via admin API.
 	if err := admin.SetOAuth(ctx, "openai", vault.OAuthCredential{
@@ -277,7 +285,7 @@ func TestDaemonAllSlicesEndToEnd(t *testing.T) {
 	// 1. OpenAI OAuth refresh + pass-through.
 	req, _ := http.NewRequest(http.MethodPost, d.DataURL()+"/llm/openai/responses", nil)
 	req.Header.Set("Authorization", "Bearer "+created.Token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := dataClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK || llmAuth != "Bearer refreshed-openai-access" {
 		t.Fatalf("OAuth LLM proxy failed: err=%v status=%v auth=%q", err, resp, llmAuth)
 	}
@@ -286,11 +294,13 @@ func TestDaemonAllSlicesEndToEnd(t *testing.T) {
 	// 2. GitHub installation token endpoint.
 	req, _ = http.NewRequest(http.MethodPost, d.DataURL()+"/github/token", nil)
 	req.Header.Set("Authorization", "Bearer "+created.Token)
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = dataClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("GitHub token failed: err=%v resp=%v", err, resp)
 	}
-	var ghResp struct{ Token string `json:"token"` }
+	var ghResp struct {
+		Token string `json:"token"`
+	}
 	_ = json.NewDecoder(resp.Body).Decode(&ghResp)
 	resp.Body.Close()
 	if ghResp.Token != "ghs_end_to_end_tok" {
@@ -300,11 +310,13 @@ func TestDaemonAllSlicesEndToEnd(t *testing.T) {
 	// 3. AWS Container Credentials endpoint using raw Authorization: vrc_... token.
 	req, _ = http.NewRequest(http.MethodGet, created.Env["AWS_CONTAINER_CREDENTIALS_FULL_URI"], nil)
 	req.Header.Set("Authorization", created.Env["AWS_CONTAINER_AUTHORIZATION_TOKEN"])
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = dataClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("AWS credentials failed: err=%v resp=%v", err, resp)
 	}
-	var awsResp struct{ AccessKeyId string `json:"AccessKeyId"` }
+	var awsResp struct {
+		AccessKeyId string `json:"AccessKeyId"`
+	}
 	_ = json.NewDecoder(resp.Body).Decode(&awsResp)
 	resp.Body.Close()
 	if awsResp.AccessKeyId != "ASIA_E2E" {
@@ -333,12 +345,18 @@ func TestDaemonAllSlicesEndToEnd(t *testing.T) {
 	}
 
 	// 6. Remote Shutdown (varco down) cleanly closes daemon and signals Done().
+	// Idle client connections are released first so the drain is normally
+	// immediate; the wait still exceeds the grace period because a spare
+	// connection dialed during the shutdown request itself is only
+	// force-closed once the grace period ends.
+	dataClient.CloseIdleConnections()
+	admin.httpClient.CloseIdleConnections()
 	if err := admin.Shutdown(ctx); err != nil {
 		t.Fatalf("admin.Shutdown: %v", err)
 	}
 	select {
 	case <-d.Done():
-	case <-time.After(3 * time.Second):
+	case <-time.After(remoteShutdownGrace + 5*time.Second):
 		t.Fatal("daemon did not shut down via POST /v1/shutdown")
 	}
 }
@@ -375,4 +393,111 @@ func TestDaemonStartupCleansOrphanSSHSockets(t *testing.T) {
 	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
 		t.Fatalf("expected orphan ssh socket removed on startup, got err=%v", err)
 	}
+}
+
+// TestDaemonShutdownForceClosesConnectionsAtDeadline pins that a graceful
+// shutdown which runs out of time tears down remaining data-plane connections
+// instead of leaving them attached to a daemon whose vault is already closed.
+func TestDaemonShutdownForceClosesConnectionsAtDeadline(t *testing.T) {
+	upstreamStarted := make(chan struct{})
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(upstreamStarted)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	defer close(release)
+
+	dir, err := os.MkdirTemp("/tmp", "vrc-shut-")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	configDir := filepath.Join(dir, "config")
+	if err := os.MkdirAll(filepath.Join(configDir, "policies"), 0o700); err != nil {
+		t.Fatalf("mkdir policies: %v", err)
+	}
+	polJSON := fmt.Sprintf(`{
+		"name": "default",
+		"routes": {
+			"http/slow": {"target": "%s", "secret": "slow-key", "methods": ["GET"], "path_prefixes": ["/"]}
+		}
+	}`, upstream.URL)
+	if err := os.WriteFile(filepath.Join(configDir, "policies", "default.json"), []byte(polJSON), 0o600); err != nil {
+		t.Fatalf("write policy: %v", err)
+	}
+
+	d, err := Start(Config{
+		StateDir:    filepath.Join(dir, "state"),
+		ConfigDir:   configDir,
+		DataAddr:    "127.0.0.1:0",
+		KeyProvider: keychain.NewMemoryProvider(nil),
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = d.Shutdown(ctx)
+	}()
+	ctx := context.Background()
+	admin := NewClient(d.AdminSocket())
+	if err := admin.SetSecret(ctx, "slow-key", "slow-secret"); err != nil {
+		t.Fatalf("SetSecret: %v", err)
+	}
+	created, err := admin.CreateSession(ctx, "default", "5m", "shutdown-deadline")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	client := newTestClient(t)
+	reqErr := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, d.DataURL()+"/http/slow/stream", nil)
+		req.Header.Set("Authorization", "Bearer "+created.Token)
+		resp, err := client.Do(req)
+		if err == nil {
+			_, err = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+		reqErr <- err
+	}()
+	select {
+	case <-upstreamStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("proxied request never reached upstream")
+	}
+
+	shutCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if err := d.Shutdown(shutCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown with an in-flight request = %v, want context.DeadlineExceeded", err)
+	}
+	select {
+	case <-d.Done():
+	default:
+		t.Fatal("Done() not closed after Shutdown returned")
+	}
+	select {
+	case err := <-reqErr:
+		if err == nil {
+			t.Fatal("in-flight request completed normally; want it cut off by forced close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight data-plane connection survived Shutdown deadline")
+	}
+}
+
+// newTestClient returns an HTTP client with its own connection pool, released at
+// test cleanup so it cannot leak into later tests. Callers expecting a prompt
+// daemon drain must call CloseIdleConnections before shutting the daemon down.
+func newTestClient(t *testing.T) *http.Client {
+	t.Helper()
+	tr := &http.Transport{}
+	t.Cleanup(tr.CloseIdleConnections)
+	return &http.Client{Transport: tr}
 }

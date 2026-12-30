@@ -238,13 +238,7 @@ func (d *Daemon) Done() <-chan struct{} {
 func (d *Daemon) Shutdown(ctx context.Context) error {
 	var shutdownErr error
 	d.shutdownOnce.Do(func() {
-		var errs []error
-		if err := d.dataSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errs = append(errs, err)
-		}
-		if err := d.adminSrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errs = append(errs, err)
-		}
+		errs := []error{shutdownServer(ctx, d.dataSrv), shutdownServer(ctx, d.adminSrv)}
 		d.sessions.RevokeAll()
 		d.mcpBridge.CloseAll()
 		d.vault.Close()
@@ -253,6 +247,19 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 		shutdownErr = errors.Join(errs...)
 	})
 	return shutdownErr
+}
+
+// shutdownServer drains srv until ctx expires, then force-closes its remaining
+// connections so they do not outlive the vault and sessions they depend on.
+// Hijacked (WebSocket) connections are not tracked by net/http and end with
+// the process.
+func shutdownServer(ctx context.Context, srv *http.Server) error {
+	err := srv.Shutdown(ctx)
+	if err == nil || errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	_ = srv.Close()
+	return err
 }
 
 func (d *Daemon) adminHandler() http.Handler {
@@ -552,10 +559,14 @@ func (d *Daemon) handleAuditTail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, events)
 }
 
+// remoteShutdownGrace bounds how long POST /v1/shutdown drains connections
+// before force-closing them.
+const remoteShutdownGrace = 5 * time.Second
+
 func (d *Daemon) handleShutdown(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "shutting_down"})
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), remoteShutdownGrace)
 		defer cancel()
 		_ = d.Shutdown(ctx)
 	}()
