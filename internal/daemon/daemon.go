@@ -93,6 +93,7 @@ type Daemon struct {
 	awsBroker    *awssts.Broker
 	adminSrv     *http.Server
 	dataSrv      *http.Server
+	proxy        *proxy.Handler
 	adminLn      net.Listener
 	dataLn       net.Listener
 	dataURL      string
@@ -203,14 +204,15 @@ func Start(cfg Config) (*Daemon, error) {
 		Handler:           d.adminHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	d.proxy = proxy.NewHandler(sessMgr, store, auditLog, proxy.Options{
+		OAuth:     oauthRefresher,
+		MCPBridge: mcpMgr,
+		GitHub:    ghBroker,
+		AWS:       awsBroker,
+		Tailscale: tsGate,
+	})
 	d.dataSrv = &http.Server{
-		Handler: proxy.NewHandler(sessMgr, store, auditLog, proxy.Options{
-			OAuth:     oauthRefresher,
-			MCPBridge: mcpMgr,
-			GitHub:    ghBroker,
-			AWS:       awsBroker,
-			Tailscale: tsGate,
-		}),
+		Handler:           d.proxy,
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
@@ -246,6 +248,13 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 		errs := []error{shutdownServer(ctx, d.dataSrv), shutdownServer(ctx, d.adminSrv)}
 		// Sessions created over admin.sock while the servers drained.
 		d.sessions.RevokeAll()
+		// Revoked egress requests write their final audit record on return.
+		// They get their own grace: ctx may already be spent by the drain.
+		waitCtx, cancelWait := context.WithTimeout(context.WithoutCancel(ctx), egressRecordGrace)
+		if err := d.proxy.WaitEgress(waitCtx); err != nil {
+			errs = append(errs, err)
+		}
+		cancelWait()
 		d.mcpBridge.CloseAll()
 		d.vault.Close()
 		_ = os.Remove(d.cfg.AdminSocket)
@@ -583,6 +592,10 @@ func (d *Daemon) handleAuditTail(w http.ResponseWriter, r *http.Request) {
 // remoteShutdownGrace bounds how long POST /v1/shutdown drains connections
 // before force-closing them.
 const remoteShutdownGrace = 5 * time.Second
+
+// egressRecordGrace bounds how long Shutdown waits for revoked egress
+// requests to write their final audit record.
+const egressRecordGrace = 250 * time.Millisecond
 
 func (d *Daemon) handleShutdown(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "shutting_down"})

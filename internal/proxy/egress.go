@@ -282,6 +282,13 @@ func (h *Handler) serveEgress(w http.ResponseWriter, r *http.Request, start time
 	h.serveForward(w, r.WithContext(ctx), ev, upstream, start)
 }
 
+// WaitEgress blocks until every active egress request has returned and
+// written its audit record, or ctx ends. Hijacked CONNECT tunnels outlive
+// http.Server.Shutdown, so the daemon calls this after revoking sessions.
+func (h *Handler) WaitEgress(ctx context.Context) error {
+	return h.tunnels.wait(ctx)
+}
+
 func (h *Handler) denyEgress(w http.ResponseWriter, r *http.Request, ev audit.Event, status int, reason string, start time.Time) {
 	if status == http.StatusProxyAuthRequired {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="varco"`)
@@ -365,37 +372,44 @@ func (h *Handler) serveConnect(w http.ResponseWriter, ev audit.Event, conns *egr
 		_ = h.audit.Record(ev)
 		return
 	}
+	// latency_ms stays setup latency; the single allow record is written when
+	// the tunnel ends so it carries the bytes relayed in each direction.
 	ev.Decision, ev.Status, ev.LatencyMS = audit.DecisionAllow, http.StatusOK, time.Since(start).Milliseconds()
-	_ = h.audit.Record(ev)
+	defer func() { _ = h.audit.Record(ev) }()
 
 	// Forward bytes the client pipelined after the CONNECT headers (e.g. a TLS ClientHello).
-	if err := forwardBuffered(brw.Reader, upstream); err != nil {
+	n, err := forwardBuffered(brw.Reader, upstream)
+	ev.BytesUp = n
+	if err != nil {
 		return
 	}
-	relay(client, upstream)
+	up, down := relay(client, upstream)
+	ev.BytesUp += up
+	ev.BytesDown = down
 }
 
-func forwardBuffered(br *bufio.Reader, dst io.Writer) error {
+func forwardBuffered(br *bufio.Reader, dst io.Writer) (int64, error) {
 	n := br.Buffered()
 	if n == 0 {
-		return nil
+		return 0, nil
 	}
 	pending, err := br.Peek(n)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	_, err = dst.Write(pending)
-	return err
+	written, err := dst.Write(pending)
+	return int64(written), err
 }
 
 // relay copies bytes in both directions, propagating half-closes, and
-// returns once both directions finish.
-func relay(client, upstream net.Conn) {
+// returns the bytes copied each way once both directions finish.
+func relay(client, upstream net.Conn) (bytesUp, bytesDown int64) {
 	var wg sync.WaitGroup
 	wg.Add(2)
-	pipe := func(dst, src net.Conn) {
+	pipe := func(dst, src net.Conn, copied *int64) {
 		defer wg.Done()
-		if _, err := io.Copy(dst, src); err != nil {
+		var err error
+		if *copied, err = io.Copy(dst, src); err != nil {
 			_ = client.Close()
 			_ = upstream.Close()
 			return
@@ -406,9 +420,10 @@ func relay(client, upstream net.Conn) {
 			_ = dst.Close()
 		}
 	}
-	go pipe(upstream, client)
-	go pipe(client, upstream)
+	go pipe(upstream, client, &bytesUp)
+	go pipe(client, upstream, &bytesDown)
 	wg.Wait()
+	return bytesUp, bytesDown
 }
 
 func (h *Handler) serveForward(w http.ResponseWriter, r *http.Request, ev audit.Event, upstream net.Conn, start time.Time) {
@@ -427,17 +442,26 @@ func (h *Handler) serveForward(w http.ResponseWriter, r *http.Request, ev audit.
 	}
 	defer tr.CloseIdleConnections()
 
-	recorded := false
-	record := func(decision audit.Decision, status int, reason string) {
-		if recorded {
+	// decide fixes the outcome and latency (receipt until upstream response
+	// headers); the single record is written once proxying ends. It is
+	// deferred because ReverseProxy panics with http.ErrAbortHandler when the
+	// response body copy fails mid-stream.
+	var up, down atomic.Int64
+	decided := false
+	decide := func(decision audit.Decision, status int, reason string) {
+		if decided {
 			return
 		}
-		recorded = true
+		decided = true
 		ev.Decision, ev.Status, ev.Reason = decision, status, reason
 		ev.LatencyMS = time.Since(start).Milliseconds()
-		_ = h.audit.Record(ev)
 	}
-	defer record(audit.DecisionDeny, http.StatusBadGateway, "upstream_request_failed")
+	defer func() {
+		decide(audit.DecisionDeny, http.StatusBadGateway, "upstream_request_failed")
+		// A failed forward keeps its counts: a partial upload still left the host.
+		ev.BytesUp, ev.BytesDown = up.Load(), down.Load()
+		_ = h.audit.Record(ev)
+	}()
 
 	rp := &httputil.ReverseProxy{
 		Transport:     tr,
@@ -453,17 +477,88 @@ func (h *Handler) serveForward(w http.ResponseWriter, r *http.Request, ev audit.
 			pr.Out.Header.Del("X-Varco-Token")
 			// Keep the query byte-for-byte; Rewrite would otherwise drop ";" segments.
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+			// ReverseProxy sets a zero-length body to nil; wrapping NoBody
+			// would switch the request to chunked encoding.
+			if pr.Out.Body != nil && pr.Out.Body != http.NoBody {
+				pr.Out.Body = &countingBody{ReadCloser: pr.Out.Body, read: &up}
+			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			record(audit.DecisionAllow, resp.StatusCode, "")
+			decide(audit.DecisionAllow, resp.StatusCode, "")
+			switch body := resp.Body.(type) {
+			case nil:
+			case io.ReadWriteCloser:
+				// A 101 upgrade body is the raw upstream stream, which
+				// ReverseProxy requires to stay writable.
+				resp.Body = wrapCountingRWBody(body, &down, &up)
+			default:
+				if body != http.NoBody {
+					resp.Body = &countingBody{ReadCloser: body, read: &down}
+				}
+			}
 			return nil
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
-			record(audit.DecisionDeny, http.StatusBadGateway, "upstream_request_failed")
+			decide(audit.DecisionDeny, http.StatusBadGateway, "upstream_request_failed")
 			writeJSONError(rw, http.StatusBadGateway, "upstream_request_failed")
 		},
 	}
 	rp.ServeHTTP(w, r)
+}
+
+// countingBody counts bytes read through it; the counter is shared with the
+// transport's write goroutine, so it is atomic.
+type countingBody struct {
+	io.ReadCloser
+	read *atomic.Int64
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.read.Add(int64(n))
+	}
+	return n, err
+}
+
+// countingRWBody counts both directions on an upgraded upstream stream.
+type countingRWBody struct {
+	io.ReadWriteCloser
+	read, written *atomic.Int64
+}
+
+func (b *countingRWBody) Read(p []byte) (int, error) {
+	n, err := b.ReadWriteCloser.Read(p)
+	if n > 0 {
+		b.read.Add(int64(n))
+	}
+	return n, err
+}
+
+func (b *countingRWBody) Write(p []byte) (int, error) {
+	n, err := b.ReadWriteCloser.Write(p)
+	if n > 0 {
+		b.written.Add(int64(n))
+	}
+	return n, err
+}
+
+// countingRWCloseWriteBody exposes CloseWrite only when the underlying stream
+// supports it, so ReverseProxy can propagate client half-closes without
+// turning an unsupported half-close into a copy error.
+type countingRWCloseWriteBody struct {
+	*countingRWBody
+	cw interface{ CloseWrite() error }
+}
+
+func (b countingRWCloseWriteBody) CloseWrite() error { return b.cw.CloseWrite() }
+
+func wrapCountingRWBody(body io.ReadWriteCloser, read, written *atomic.Int64) io.ReadWriteCloser {
+	b := &countingRWBody{ReadWriteCloser: body, read: read, written: written}
+	if cw, ok := body.(interface{ CloseWrite() error }); ok {
+		return countingRWCloseWriteBody{countingRWBody: b, cw: cw}
+	}
+	return b
 }
 
 // egressConns is one egress request's closable state: its context and the
@@ -506,11 +601,14 @@ func (e *egressConns) close() {
 }
 
 // tunnelRegistry tracks open egress requests per session so revocation,
-// expiry, and shutdown close them through session cleanup hooks.
+// expiry, and shutdown close them through session cleanup hooks. It also
+// counts active requests so shutdown can wait for their audit records.
 type tunnelRegistry struct {
 	mu        sync.Mutex
 	nextID    uint64
 	bySession map[string]map[uint64]*egressConns
+	active    int
+	idle      chan struct{} // closed when active drops to zero; nil when unwatched
 }
 
 func newTunnelRegistry() *tunnelRegistry {
@@ -530,6 +628,7 @@ func (t *tunnelRegistry) track(sessions *session.Manager, sessionID string, conn
 		t.bySession[sessionID] = set
 	}
 	set[id] = conns
+	t.active++
 	t.mu.Unlock()
 
 	if !attached {
@@ -540,7 +639,32 @@ func (t *tunnelRegistry) track(sessions *session.Manager, sessionID string, conn
 		if set, ok := t.bySession[sessionID]; ok {
 			delete(set, id)
 		}
+		t.active--
+		if t.active == 0 && t.idle != nil {
+			close(t.idle)
+			t.idle = nil
+		}
 		t.mu.Unlock()
+	}
+}
+
+// wait blocks until no egress request is active or ctx ends.
+func (t *tunnelRegistry) wait(ctx context.Context) error {
+	t.mu.Lock()
+	if t.active == 0 {
+		t.mu.Unlock()
+		return nil
+	}
+	if t.idle == nil {
+		t.idle = make(chan struct{})
+	}
+	idle := t.idle
+	t.mu.Unlock()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

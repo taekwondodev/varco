@@ -10,7 +10,7 @@
 ## Security invariants
 
 1. **Single master key in macOS Keychain:** `varco` stores one 32-byte KEK in the macOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`). All vault files are encrypted with AES-256-GCM using a fresh 32-byte random salt and per-write HKDF-SHA256 derived key, authenticated with versioned AAD.
-2. **No secrets in child environments or logs:** Child processes only receive ephemeral session tokens. `vault.Secret` redacts `String()`, `GoString()`, and `MarshalJSON()`. Audit records log metadata only (`ts`, `session_id`, `policy`, `adapter`, `route`, `method`, `target`, `decision`, `reason`, `status`, `latency_ms`).
+2. **No secrets in child environments or logs:** Child processes only receive ephemeral session tokens. `vault.Secret` redacts `String()`, `GoString()`, and `MarshalJSON()`. Audit records log metadata only (`ts`, `session_id`, `policy`, `adapter`, `route`, `method`, `target`, `decision`, `reason`, `status`, `latency_ms`, and on egress `bytes_up`/`bytes_down` counts).
 3. **Hashed session storage:** Session tokens are 256-bit random values prefixed with `vrc_`. The daemon retains only their SHA-256 digest and verifies lookups in constant time.
 4. **Control plane isolation:** Vault mutations, session creation/revocation, and audit reads are served exclusively over the local `0600` Unix socket, never on the TCP data plane.
 5. **Host-bound secret injection:** Outbound requests are forwarded only to policy-declared upstream origins, allowed path prefixes (after lexical normalization and traversal rejection), and allowed HTTP methods. Redirects are never auto-followed by the proxy so injected headers cannot leak to a third-party host.

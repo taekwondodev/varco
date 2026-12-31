@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/taekwondodev/varco/internal/audit"
 	"github.com/taekwondodev/varco/internal/daemon"
 	"github.com/taekwondodev/varco/internal/keychain"
 )
@@ -83,5 +84,28 @@ func TestCLIExecInjectsSessionEnvAndRevokesOnExit(t *testing.T) {
 	}
 	if code := run([]string{"stop", sessions[0].ID}); code != 0 {
 		t.Fatalf("varco stop returned %d, want 0", code)
+	}
+}
+
+func TestLogExtraShowsTransferSizesOnlyWhenBytesMoved(t *testing.T) {
+	cases := []struct {
+		ev   audit.Event
+		want string
+	}{
+		{audit.Event{Status: 200, LatencyMS: 12}, "200 12ms"},
+		{audit.Event{Status: 403, Reason: "host_not_allowed"}, "host_not_allowed 403 0ms"},
+		{audit.Event{Status: 200, LatencyMS: 12, BytesUp: 40 << 20, BytesDown: 1229}, "200 12ms up=40.0MB down=1.2KB"},
+		{audit.Event{Status: 200, LatencyMS: 3, BytesDown: 512}, "200 3ms up=0B down=512B"},
+		{audit.Event{Status: 502, Reason: "upstream_request_failed", BytesUp: 1536}, "upstream_request_failed 502 0ms up=1.5KB down=0B"},
+	}
+	for _, tc := range cases {
+		if got := logExtra(tc.ev); got != tc.want {
+			t.Errorf("logExtra(%+v) = %q, want %q", tc.ev, got, tc.want)
+		}
+	}
+	for n, want := range map[int64]string{0: "0B", 1023: "1023B", 1024: "1.0KB", 1<<20 - 1: "1.0MB", 1 << 20: "1.0MB", 5 << 30: "5.0GB", 2048 << 30: "2048.0GB"} {
+		if got := formatBytes(n); got != want {
+			t.Errorf("formatBytes(%d) = %q, want %q", n, got, want)
+		}
 	}
 }

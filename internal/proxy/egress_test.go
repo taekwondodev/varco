@@ -69,6 +69,16 @@ func newEgressEnv(t *testing.T, policyJSON string, allowLoopback bool) *egressEn
 	env.handler = h
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
+	// Like daemon shutdown: close leftover tunnels and wait for their final
+	// audit records before the audit TempDir is removed.
+	t.Cleanup(func() {
+		env.sessions.RevokeAll()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := h.WaitEgress(ctx); err != nil {
+			t.Errorf("WaitEgress: %v", err)
+		}
+	})
 	env.addr = srv.Listener.Addr().String()
 	return env
 }
@@ -670,17 +680,36 @@ func TestEgressSessionEndClosesTunnelsAndForwards(t *testing.T) {
 		return got
 	}
 
+	// The tunnel's single allow record still carries the bytes relayed before it was closed.
+	wantTunnelBytes := func(t *testing.T, sessionID string) {
+		t.Helper()
+		ev := waitSessionAllow(t, env.auditPath, sessionID)
+		if ev.Method != http.MethodConnect || ev.BytesUp != 4 || ev.BytesDown != 4 {
+			t.Fatalf("tunnel record = %+v, want CONNECT with 4 bytes each way", ev)
+		}
+	}
+
 	t.Run("revoke", func(t *testing.T) {
 		created := env.newSession(t)
 		tunnel := openTunnel(t, created.Token)
 		_ = env.sessions.Revoke(created.Info.ID)
 		expectClosedWithin(t, tunnel.br, tunnel.conn, time.Second)
+		wantTunnelBytes(t, created.Info.ID)
 	})
 
 	t.Run("revoke all", func(t *testing.T) {
 		created := env.newSession(t)
 		tunnel := openTunnel(t, created.Token)
 		env.sessions.RevokeAll()
+		// Daemon shutdown relies on the record being on disk once WaitEgress returns.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := env.handler.WaitEgress(ctx); err != nil {
+			t.Fatalf("WaitEgress: %v", err)
+		}
+		if recs := sessionAllowRecords(env.auditPath, created.Info.ID); len(recs) != 1 || recs[0].BytesUp != 4 || recs[0].BytesDown != 4 {
+			t.Fatalf("records after WaitEgress = %+v, want one with 4 bytes each way", recs)
+		}
 		expectClosedWithin(t, tunnel.br, tunnel.conn, time.Second)
 	})
 
@@ -691,6 +720,7 @@ func TestEgressSessionEndClosesTunnelsAndForwards(t *testing.T) {
 		}
 		tunnel := openTunnel(t, created.Token)
 		expectClosedWithin(t, tunnel.br, tunnel.conn, time.Second)
+		wantTunnelBytes(t, created.Info.ID)
 	})
 
 	t.Run("in-flight forward", func(t *testing.T) {
@@ -712,12 +742,84 @@ func TestEgressSessionEndClosesTunnelsAndForwards(t *testing.T) {
 		}
 		_ = env.sessions.Revoke(created.Info.ID)
 		expectClosedWithin(t, got.br, got.conn, time.Second)
+		// The aborted body copy still records the decoded bytes already relayed.
+		ev := waitSessionAllow(t, env.auditPath, created.Info.ID)
+		if ev.Method != http.MethodGet || ev.Status != http.StatusOK || ev.BytesUp != 0 || ev.BytesDown != int64(len("first\n")) {
+			t.Fatalf("forward record = %+v, want GET 200 with 6 bytes down", ev)
+		}
 	})
+}
+
+func TestEgressFailedForwardKeepsUploadedBytes(t *testing.T) {
+	// The origin reads part of the upload, then drops the connection unanswered.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = io.ReadFull(c, make([]byte, 4096))
+		_ = c.Close()
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	env := newEgressEnv(t, egressPolicy(port), true)
+	env.hosts["example.com"] = []netip.Addr{loopback}
+	created := env.newSession(t)
+	host := fmt.Sprintf("example.com:%d", port)
+	body := strings.Repeat("x", 64<<10)
+	got := env.send(t, "POST http://"+host+"/upload HTTP/1.1\r\nHost: "+host+"\r\n"+bearer(created.Token)+"\r\nContent-Length: "+fmt.Sprint(len(body))+"\r\n\r\n"+body)
+	wantDeny(t, got, http.StatusBadGateway, "upstream_request_failed")
+
+	waitAuditLines(t, env.auditPath, 1)
+	data, _ := os.ReadFile(env.auditPath)
+	var ev audit.Event
+	if err := json.Unmarshal(data, &ev); err != nil || strings.Count(string(data), "\n") != 1 {
+		t.Fatalf("audit = %s (%v), want one record", data, err)
+	}
+	if ev.Decision != audit.DecisionDeny || ev.Reason != "upstream_request_failed" || ev.BytesUp == 0 || ev.BytesUp > int64(len(body)) {
+		t.Fatalf("record = %+v, want deny upstream_request_failed with 0 < bytes_up <= %d", ev, len(body))
+	}
+}
+
+// waitSessionAllow waits for sessionID's allow record and requires it to be the only one.
+func waitSessionAllow(t *testing.T, path, sessionID string) audit.Event {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		found := sessionAllowRecords(path, sessionID)
+		switch {
+		case len(found) > 1:
+			t.Fatalf("session %s has %d allow records, want 1: %+v", sessionID, len(found), found)
+		case len(found) == 1:
+			return found[0]
+		case time.Now().After(deadline):
+			t.Fatalf("no allow record for session %s", sessionID)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func sessionAllowRecords(path, sessionID string) []audit.Event {
+	data, _ := os.ReadFile(path)
+	var found []audit.Event
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var ev audit.Event
+		if json.Unmarshal([]byte(line), &ev) == nil && ev.SessionID == sessionID && ev.Decision == audit.DecisionAllow {
+			found = append(found, ev)
+		}
+	}
+	return found
 }
 
 func TestEgressAuditRecords(t *testing.T) {
 	echoPort, _ := startEcho(t)
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
 		_, _ = io.WriteString(w, "ok")
 	}))
 	defer origin.Close()
@@ -731,10 +833,29 @@ func TestEgressAuditRecords(t *testing.T) {
 
 	env.send(t, connectReq(tunnelTarget))
 	env.send(t, connectReq("other.test:443", bearer(created.Token)))
-	tunnel := env.send(t, connectReq("Example.COM.:"+fmt.Sprint(echoPort), bearer(created.Token)))
-	// The 200 is written before the allow record; wait for it so records stay ordered.
-	waitAuditLines(t, env.auditPath, 3)
+	// "hello" is pipelined after the CONNECT headers; " world" follows the 200.
+	sent := time.Now()
+	tunnel := env.send(t, connectReq("Example.COM.:"+fmt.Sprint(echoPort), bearer(created.Token))+"hello")
+	if tunnel.status != http.StatusOK {
+		t.Fatalf("CONNECT status = %d %q", tunnel.status, tunnel.reason)
+	}
+	if _, err := io.WriteString(tunnel.conn, " world"); err != nil {
+		t.Fatalf("write through tunnel: %v", err)
+	}
+	echoed := make([]byte, len("hello world"))
+	if _, err := io.ReadFull(tunnel.br, echoed); err != nil || string(echoed) != "hello world" {
+		t.Fatalf("echo through tunnel: %q %v", echoed, err)
+	}
+	// Setup latency is captured before the echo returns, so it cannot exceed this.
+	setup := time.Since(sent)
+	// The open tunnel has no record yet; relay time must not count as setup latency.
+	const relayPause = 50 * time.Millisecond
+	time.Sleep(relayPause)
+	if data, _ := os.ReadFile(env.auditPath); strings.Count(string(data), "\n") != 2 {
+		t.Fatalf("audit before tunnel close:\n%s", data)
+	}
 	_ = tunnel.conn.Close()
+	waitAuditLines(t, env.auditPath, 3)
 	env.send(t, "POST http://"+forwardTarget+"/secret-path?secret-query=1 HTTP/1.1\r\nHost: "+forwardTarget+"\r\n"+bearer(created.Token)+"\r\nContent-Length: 11\r\n\r\nsecret-body")
 	waitAuditLines(t, env.auditPath, 4)
 
@@ -751,8 +872,8 @@ func TestEgressAuditRecords(t *testing.T) {
 	want := []audit.Event{
 		{Adapter: "egress", Method: "CONNECT", Target: tunnelTarget, Decision: audit.DecisionDeny, Reason: "proxy_auth_required", Status: 407},
 		{Adapter: "egress", Method: "CONNECT", Target: "other.test:443", Decision: audit.DecisionDeny, Reason: "host_not_allowed", Status: 403, SessionID: created.Info.ID, Policy: "egress"},
-		{Adapter: "egress", Method: "CONNECT", Target: tunnelTarget, Decision: audit.DecisionAllow, Status: 200, SessionID: created.Info.ID, Policy: "egress"},
-		{Adapter: "egress", Method: "POST", Target: forwardTarget, Decision: audit.DecisionAllow, Status: 200, SessionID: created.Info.ID, Policy: "egress"},
+		{Adapter: "egress", Method: "CONNECT", Target: tunnelTarget, Decision: audit.DecisionAllow, Status: 200, SessionID: created.Info.ID, Policy: "egress", BytesUp: 11, BytesDown: 11},
+		{Adapter: "egress", Method: "POST", Target: forwardTarget, Decision: audit.DecisionAllow, Status: 200, SessionID: created.Info.ID, Policy: "egress", BytesUp: 11, BytesDown: 2},
 	}
 	if len(lines) != len(want) {
 		t.Fatalf("audit has %d lines, want %d:\n%s", len(lines), len(want), data)
@@ -765,10 +886,60 @@ func TestEgressAuditRecords(t *testing.T) {
 		if ev.Timestamp.IsZero() {
 			t.Fatalf("line %d missing ts", i)
 		}
+		if i == 2 && ev.LatencyMS > setup.Milliseconds() {
+			t.Fatalf("tunnel latency_ms = %d, want setup latency <= %d (relay paused %s)", ev.LatencyMS, setup.Milliseconds(), relayPause)
+		}
 		ev.Timestamp, ev.LatencyMS = time.Time{}, 0
 		if ev != want[i] {
 			t.Fatalf("line %d = %+v, want %+v", i, ev, want[i])
 		}
+	}
+}
+
+func TestEgressForwardUpgradeCountsBothDirections(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") != "echo" {
+			http.Error(w, "upgrade required", http.StatusBadRequest)
+			return
+		}
+		conn, brw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+		_ = brw.Flush()
+		// Reply only after the client's half-close arrives.
+		got, _ := io.ReadAll(brw)
+		_, _ = conn.Write(append(got, " done"...))
+	}))
+	defer origin.Close()
+	originPort := listenerPort(t, origin.URL)
+
+	env := newEgressEnv(t, egressPolicy(originPort), true)
+	env.hosts["example.com"] = []netip.Addr{loopback}
+	created := env.newSession(t)
+	host := fmt.Sprintf("example.com:%d", originPort)
+
+	got := env.send(t, "GET http://"+host+"/ws HTTP/1.1\r\nHost: "+host+"\r\nConnection: Upgrade\r\nUpgrade: echo\r\n"+bearer(created.Token)+"\r\n\r\n")
+	if got.status != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade status = %d %q", got.status, got.reason)
+	}
+	if _, err := io.WriteString(got.conn, "upgraded"); err != nil {
+		t.Fatalf("write upgraded stream: %v", err)
+	}
+	if err := got.conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatalf("half-close: %v", err)
+	}
+	reply, err := io.ReadAll(got.br)
+	if err != nil || string(reply) != "upgraded done" {
+		t.Fatalf("reply after half-close: %q %v", reply, err)
+	}
+	_ = got.conn.Close()
+
+	ev := waitSessionAllow(t, env.auditPath, created.Info.ID)
+	if ev.Status != http.StatusSwitchingProtocols || ev.BytesUp != 8 || ev.BytesDown != int64(len("upgraded done")) {
+		t.Fatalf("upgrade record = %+v, want 101 with 8 bytes up and 13 down", ev)
 	}
 }
 

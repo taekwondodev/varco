@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -50,5 +51,22 @@ func TestAuditLoggerPermissionsTailAndResilience(t *testing.T) {
 	}
 	if len(tail) != 2 || tail[0].Status != 203 || tail[1].Status != 204 {
 		t.Fatalf("unexpected tail: %+v", tail)
+	}
+}
+
+func TestEventByteCountsOmittedWhenZero(t *testing.T) {
+	plain, err := json.Marshal(Event{Adapter: "http", Decision: DecisionAllow, Status: 200})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if want := `{"ts":"0001-01-01T00:00:00Z","adapter":"http","decision":"allow","status":200}`; string(plain) != want {
+		t.Fatalf("plain event = %s, want %s", plain, want)
+	}
+	counted, err := json.Marshal(Event{Adapter: "egress", Decision: DecisionAllow, Status: 200, LatencyMS: 4, BytesUp: 11, BytesDown: 7})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if want := `{"ts":"0001-01-01T00:00:00Z","adapter":"egress","decision":"allow","status":200,"latency_ms":4,"bytes_up":11,"bytes_down":7}`; string(counted) != want {
+		t.Fatalf("counted event = %s, want %s", counted, want)
 	}
 }

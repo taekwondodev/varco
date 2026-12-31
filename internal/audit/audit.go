@@ -30,6 +30,8 @@ type Event struct {
 	Reason    string    `json:"reason,omitempty"`
 	Status    int       `json:"status,omitempty"`
 	LatencyMS int64     `json:"latency_ms,omitempty"`
+	BytesUp   int64     `json:"bytes_up,omitempty"`
+	BytesDown int64     `json:"bytes_down,omitempty"`
 }
 
 type Logger struct {

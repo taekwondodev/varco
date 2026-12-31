@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/taekwondodev/varco/internal/audit"
 	"github.com/taekwondodev/varco/internal/daemon"
 	"github.com/taekwondodev/varco/internal/oauth"
 	"github.com/taekwondodev/varco/internal/policy"
@@ -742,10 +743,6 @@ func cmdLog(args []string) int {
 		return 0
 	}
 	for _, ev := range events {
-		extra := fmt.Sprintf("%d %dms", ev.Status, ev.LatencyMS)
-		if ev.Reason != "" {
-			extra = ev.Reason + " " + extra
-		}
 		fmt.Printf("%s %-5s %-8s %s/%s %-6s %s (%s)\n",
 			ev.Timestamp.Local().Format("15:04:05"),
 			ev.Decision,
@@ -754,10 +751,39 @@ func cmdLog(args []string) int {
 			ev.Route,
 			ev.Method,
 			ev.Target,
-			extra,
+			logExtra(ev),
 		)
 	}
 	return 0
+}
+
+// logExtra renders the parenthesized tail of a varco log line; transfer
+// sizes appear only for events that moved bytes.
+func logExtra(ev audit.Event) string {
+	extra := fmt.Sprintf("%d %dms", ev.Status, ev.LatencyMS)
+	if ev.Reason != "" {
+		extra = ev.Reason + " " + extra
+	}
+	if ev.BytesUp > 0 || ev.BytesDown > 0 {
+		extra += " up=" + formatBytes(ev.BytesUp) + " down=" + formatBytes(ev.BytesDown)
+	}
+	return extra
+}
+
+func formatBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return strconv.FormatInt(n, 10) + "B"
+	}
+	v, suffix := float64(n)/unit, "KB"
+	for _, s := range []string{"MB", "GB"} {
+		// Promote before rounding would print 1024.0 of the smaller unit.
+		if v < unit-0.05 {
+			break
+		}
+		v, suffix = v/unit, s
+	}
+	return strconv.FormatFloat(v, 'f', 1, 64) + suffix
 }
 
 func cmdGitCredential(args []string) int {
